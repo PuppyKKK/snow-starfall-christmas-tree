@@ -1,0 +1,2456 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>雪夜星瀑 · 粒子星光圣诞树</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #03060f; color: #e6f0ff;
+    user-select: none; -webkit-user-select: none;
+    touch-action: none;
+  }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+  }
+  #greeting {
+    position: fixed; left: 0; right: 0; bottom: max(18px, 3.2vh);
+    text-align: center; pointer-events: none; z-index: 5;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: clamp(13px, 1.4vw, 18px);
+    letter-spacing: 0.42em; padding-left: 0.42em;
+    color: #e6f0ff; opacity: 0.72;
+    text-shadow: 0 0 12px rgba(200, 230, 255, 0.55), 0 0 28px rgba(130, 185, 255, 0.35);
+  }
+  #controls {
+    position: fixed; right: 18px; bottom: 18px; z-index: 10;
+    display: flex; gap: 12px; align-items: center;
+  }
+  .glass-btn {
+    width: 42px; height: 42px; border-radius: 50%;
+    border: 1px solid rgba(180, 220, 255, 0.35);
+    background: rgba(140, 190, 255, 0.10);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    color: #dff0ff; font-size: 18px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; outline: none;
+    box-shadow: 0 0 14px rgba(120, 180, 255, 0.18), inset 0 0 8px rgba(200, 230, 255, 0.12);
+    text-shadow: 0 0 10px rgba(200, 235, 255, 0.85);
+    transition: transform 0.2s ease, background 0.2s ease, border-color 0.2s ease;
+  }
+  .glass-btn:hover { background: rgba(140, 190, 255, 0.20); border-color: rgba(200, 235, 255, 0.55); }
+  .glass-btn:active { transform: scale(0.92); }
+  .glass-btn.spin { animation: btnSpin 0.65s cubic-bezier(0.22, 0.8, 0.3, 1); }
+  .glass-btn.muted { opacity: 0.58; text-shadow: none; }
+  @keyframes btnSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="greeting"></div>
+<div id="controls">
+  <button id="btn-replay" class="glass-btn" type="button" aria-label="重播" title="重播">&#x21BB;</button>
+  <button id="btn-audio" class="glass-btn muted" type="button" aria-label="音乐开关" title="音乐开关">&#x266B;</button>
+</div>
+<script>
+(() => {
+'use strict';
+
+/* ==================== 1. 配置 ==================== */
+const CONFIG = {
+  TEXT: 'Merry Christmas',
+  CYCLE: 24.0,
+  SEED: 20251225,
+  FOV_DEG: 38,
+  NEAR: 0.1,
+  FAR: 90.0,
+  TREE_BASE_Y: -2.4,
+  TREE_TOP_Y: 4.4,
+  TREE_HEIGHT: 6.8,
+  GROUND_Y: -2.45,
+  STAR_Y: 4.95,
+  STAR_R: 0.55,
+  BRANCH_COUNT: 260,
+  FLOATS_PER_PARTICLE: 20
+};
+
+document.getElementById('greeting').textContent = CONFIG.TEXT;
+const REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const IS_MOBILE = ('ontouchstart' in window) || navigator.maxTouchPoints > 0 || window.innerWidth < 768;
+const COUNT_SCALE = IS_MOBILE ? 0.4 : 1.0;
+const SIZE_SCALE = IS_MOBILE ? 0.9 : 1.0;
+
+/* ==================== 2. 数学与随机 ==================== */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(CONFIG.SEED);
+function rand(a, b) { return a + (b - a) * rng(); }
+function gauss() {
+  let u = 0, v = 0;
+  while (u <= 1e-7) u = rng();
+  while (v <= 1e-7) v = rng();
+  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(6.28318530718 * v);
+}
+function clamp(x, a, b) { return x < a ? a : (x > b ? b : x); }
+function mix(a, b, t) { return a + (b - a) * t; }
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function hexToRgb(hex) {
+  const v = parseInt(hex.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+function lerpColorStops(stops, t) {
+  if (t <= stops[0][0]) return stops[0][1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i], b = stops[i + 1];
+    if (t <= b[0]) {
+      const k = (t - a[0]) / (b[0] - a[0]);
+      return [mix(a[1][0], b[1][0], k), mix(a[1][1], b[1][1], k), mix(a[1][2], b[1][2], k)];
+    }
+  }
+  return stops[stops.length - 1][1];
+}
+
+// 4x4 列主序矩阵工具（复用数组，无每帧分配）
+function mat4Multiply(out, a, b) {
+  for (let c = 0; c < 4; c++) {
+    const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+    out[c * 4]     = a[0] * b0 + a[4] * b1 + a[8]  * b2 + a[12] * b3;
+    out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9]  * b2 + a[13] * b3;
+    out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+function mat4LookAt(out, ex, ey, ez, tx, ty, tz) {
+  let zx = ex - tx, zy = ey - ty, zz = ez - tz;
+  let len = Math.hypot(zx, zy, zz); zx /= len; zy /= len; zz /= len;
+  let xx = zz, xy = 0, xz = -zx;
+  len = Math.hypot(xx, xy, xz); xx /= len; xz /= len;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+  out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+  out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx * ex + xy * ey + xz * ez);
+  out[13] = -(yx * ex + yy * ey + yz * ez);
+  out[14] = -(zx * ex + zy * ey + zz * ez);
+  out[15] = 1;
+  return out;
+}
+function mat4Perspective(out, fovRad, aspect, near, far, yShift) {
+  const f = 1.0 / Math.tan(fovRad * 0.5);
+  const nf = 1.0 / (near - far);
+  out.fill(0);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[9] = yShift;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = 2 * far * near * nf;
+  return out;
+}
+function buildTreeModel(out, yaw, pitch, scale) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const by = CONFIG.TREE_BASE_Y;
+  const r00 = cy * scale,       r01 = 0,          r02 = sy * scale;
+  const r10 = sp * sy * scale,  r11 = cp * scale, r12 = -sp * cy * scale;
+  const r20 = -cp * sy * scale, r21 = sp * scale, r22 = cp * cy * scale;
+  out[0] = r00; out[1] = r10; out[2] = r20; out[3] = 0;
+  out[4] = r01; out[5] = r11; out[6] = r21; out[7] = 0;
+  out[8] = r02; out[9] = r12; out[10] = r22; out[11] = 0;
+  out[12] = -r01 * by;
+  out[13] = by - r11 * by;
+  out[14] = -r21 * by;
+  out[15] = 1;
+  return out;
+}
+
+// 动态求相机距离 D 与垂直偏移 yShift，满足上下左右安全留白
+function computeCameraFraming(aspect) {
+  const fovRad = CONFIG.FOV_DEG * Math.PI / 180;
+  const tanHalf = Math.tan(fovRad * 0.5);
+  const pts = [
+    [0, 5.5, 0],
+    [-2.7, -1.7, 0], [2.7, -1.7, 0],
+    [-2.7, 0.2, 0],  [2.7, 0.2, 0],
+    [0, -2.45, 2.6]
+  ];
+  const minTopY = 1 - 2 * 0.08;
+  const maxBotY = -1 + 2 * 0.12;
+  const availH = minTopY - maxBotY;
+  const maxSideX = 1 - 2 * 0.06;
+  const tmpView = new Float32Array(16);
+
+  function evaluate(D) {
+    mat4LookAt(tmpView, 0, 1.25, D, 0, 1.05, 0);
+    let yMin = 1e9, yMax = -1e9, xAbs = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const vx = tmpView[0] * p[0] + tmpView[4] * p[1] + tmpView[8]  * p[2] + tmpView[12];
+      const vy = tmpView[1] * p[0] + tmpView[5] * p[1] + tmpView[9]  * p[2] + tmpView[13];
+      const vz = tmpView[2] * p[0] + tmpView[6] * p[1] + tmpView[10] * p[2] + tmpView[14];
+      const nz = -vz;
+      const ndcY = vy / (nz * tanHalf);
+      const ndcX = vx / (nz * tanHalf * aspect);
+      if (ndcY < yMin) yMin = ndcY;
+      if (ndcY > yMax) yMax = ndcY;
+      if (Math.abs(ndcX) > xAbs) xAbs = Math.abs(ndcX);
+    }
+    return { yMin, yMax, xAbs, spanY: yMax - yMin };
+  }
+
+  let lo = 7.0, hi = 40.0;
+  for (let iter = 0; iter < 28; iter++) {
+    const mid = 0.5 * (lo + hi);
+    const r = evaluate(mid);
+    if (r.spanY <= availH && r.xAbs <= maxSideX) hi = mid;
+    else lo = mid;
+  }
+  const D = hi;
+  const r = evaluate(D);
+  const targetCenterY = 0.5 * (minTopY + maxBotY);
+  const curCenterY = 0.5 * (r.yMin + r.yMax);
+  const yShift = -(targetCenterY - curCenterY);
+  return { D, yShift };
+}
+
+/* ==================== 3. 粒子生成 ==================== */
+const CANOPY_STOPS = [
+  [0.00, hexToRgb('#1e3f8a')],
+  [0.30, hexToRgb('#2b5fc4')],
+  [0.50, hexToRgb('#4a8cff')],
+  [0.75, hexToRgb('#8cc4ff')],
+  [1.00, hexToRgb('#eaf4ff')]
+];
+const RIBBON_STOPS = [
+  [0.00, hexToRgb('#fff1c2')],
+  [0.25, hexToRgb('#ffd27a')],
+  [0.55, hexToRgb('#eaf4ff')],
+  [1.00, hexToRgb('#7ff0ff')]
+];
+const ORNAMENT_COLORS = [
+  hexToRgb('#ffd27a'),
+  hexToRgb('#ffb85c'),
+  hexToRgb('#ff5a6e'),
+  hexToRgb('#8fd3ff'),
+  hexToRgb('#fff6e0')
+];
+const COL_FILL = hexToRgb('#2450a8');
+const COL_CYAN_EDGE = hexToRgb('#7ff0ff');
+const COL_VEIN = hexToRgb('#cfe9ff');
+const COL_SNOW_W1 = hexToRgb('#e6f0ff');
+const COL_SNOW_W2 = hexToRgb('#ffffff');
+const COL_SNOW_CYAN = hexToRgb('#9ff3ff');
+const COL_MOUND_A = hexToRgb('#4a6fa8');
+const COL_MOUND_B = hexToRgb('#c9dcff');
+const COL_STAR_CORE = hexToRgb('#fffaf0');
+const COL_STAR_OUT1 = hexToRgb('#ffe9b0');
+const COL_STAR_OUT2 = hexToRgb('#ffd27a');
+const COL_STAR_HALO = hexToRgb('#ffcf6e');
+const COL_BG_1 = hexToRgb('#cfe0ff');
+const COL_BG_2 = hexToRgb('#8fd3ff');
+const COL_BG_3 = hexToRgb('#ffd27a');
+
+function mainBranchPos(y0, theta, L, s) {
+  const r = L * s;
+  const y = Math.max(-2.42, y0 - L * (0.75 * s - 0.48 * s * s));
+  return [r * Math.cos(theta), y, r * Math.sin(theta)];
+}
+
+function generateParticles() {
+  const sc = (n) => Math.max(1, Math.round(n * COUNT_SCALE));
+  const isPortrait = window.innerHeight > window.innerWidth;
+
+  const nCanopyMain = sc(92000);
+  const nCanopyFill = sc(15400);
+  const nCanopyTip  = sc(2600);
+  const nCanopy     = nCanopyMain + nCanopyFill + nCanopyTip;
+  const nVein       = CONFIG.BRANCH_COUNT * 17;
+  const nRibMain    = sc(30000);
+  const nRibSide    = sc(9000);
+  const nRibDust    = sc(9000);
+  const nRibbon     = nRibMain + nRibSide + nRibDust;
+  const nOrnaments  = sc(360);
+  const nStarOut    = sc(3400);
+  const nStarIn     = sc(1200);
+  const nStarCore   = sc(600);
+  const nStarHalo   = sc(400);
+  const nStarRays   = 8 * sc(60);
+  const nStarRip    = 2 * sc(120);
+  const nStar       = nStarOut + nStarIn + nStarCore + nStarHalo + nStarRays + nStarRip;
+  const nSnowField  = sc(10000);
+  const nSnowMound  = sc(4000);
+  const nSnowGlint  = sc(2000);
+  const nGround     = nSnowField + nSnowMound + nSnowGlint;
+  const nSnowFar    = sc(9000);
+  const nSnowMid    = sc(2600);
+  const nSnowNear   = sc(320);
+  const nSnow       = nSnowFar + nSnowMid + nSnowNear;
+  const nBokeh      = Math.max(16, Math.round((isPortrait ? 80 : 160) * COUNT_SCALE));
+  const nBgDust     = sc(18000);
+  const nGuide      = sc(18000);
+  const nAfterglow  = sc(3640);
+  const nClickPool  = 360;
+  const nTrailDust  = nGuide + nAfterglow + nClickPool;
+  const nWaveMist   = sc(6000);
+
+  const ornSpecs = [];
+  let nOrnParticles = 0;
+
+  // 生成 260 根枝条
+  const branches = [];
+  let totalWeight = 0;
+  const DEG = Math.PI / 180;
+  for (let i = 0; i < CONFIG.BRANCH_COUNT; i++) {
+    const u = (i + 0.5) / CONFIG.BRANCH_COUNT;
+    const h = 1.0 - Math.pow(1.0 - u, 0.62);
+    const y0 = CONFIG.TREE_BASE_Y + CONFIG.TREE_HEIGHT * (0.09 + 0.90 * h) + rand(-0.1, 0.1);
+    const theta = i * 137.508 * DEG + rand(-8, 8) * DEG;
+    const L = 2.15 * Math.pow(1.0 - h, 0.88) * rand(0.82, 1.10) * (1.0 + 0.10 * Math.sin(14 * Math.PI * h)) + 0.10;
+    const w = L + 0.35;
+    totalWeight += w;
+    branches.push({ i, h, y0, theta, L, w });
+  }
+
+  for (let k = 0; k < nOrnaments; k++) {
+    const b = branches[Math.floor(rng() * branches.length)];
+    const s = rand(0.72, 1.0);
+    const p = mainBranchPos(b.y0, b.theta, b.L, s);
+    const side = (rng() < 0.5 ? -1 : 1) * rand(0.02, 0.08);
+    const tx = -Math.sin(b.theta), tz = Math.cos(b.theta);
+    const x = p[0] + tx * side, y = p[1] + rand(-0.04, 0.03), z = p[2] + tz * side;
+    const nOrbit = 8 + Math.floor(rng() * 7);
+    const col = ORNAMENT_COLORS[Math.floor(rng() * ORNAMENT_COLORS.length)];
+    const period = rand(1.6, 3.4);
+    ornSpecs.push({ x, y, z, nOrbit, col, period, idx: k });
+    nOrnParticles += 2 + nOrbit;
+  }
+
+  const totalCount = nCanopy + nVein + nRibbon + nOrnParticles + nStar + nGround + nSnow + nBokeh + nBgDust + nTrailDust + nWaveMist;
+  const data = new Float32Array(totalCount * CONFIG.FLOATS_PER_PARTICLE);
+  let cursor = 0;
+
+  function pushParticle(
+    x, y, z, sizePx,
+    r, g, b, alpha,
+    birth, duration, seed, kind,
+    p0, p1, p2, p3,
+    ox, oy, oz, lag
+  ) {
+    const o = cursor * 20;
+    data[o] = x; data[o + 1] = y; data[o + 2] = z; data[o + 3] = sizePx * SIZE_SCALE;
+    data[o + 4] = r; data[o + 5] = g; data[o + 6] = b; data[o + 7] = alpha;
+    data[o + 8] = birth; data[o + 9] = duration; data[o + 10] = seed; data[o + 11] = kind;
+    data[o + 12] = p0; data[o + 13] = p1; data[o + 14] = p2; data[o + 15] = p3;
+    data[o + 16] = ox; data[o + 17] = oy; data[o + 18] = oz; data[o + 19] = lag;
+    cursor++;
+  }
+
+  // 四周立体星海起始点（360° 环绕整棵树四周与夜空，避免堆在顶部形成团块）
+  function darkStarOrigin() {
+    const r = rand(3.2, 10.5);
+    const a = rand(0, Math.PI * 2);
+    const y = rand(-1.8, 8.8);
+    return [r * Math.cos(a), y, r * Math.sin(a)];
+  }
+
+  // 顶星四周三维球壳起始星点（均匀球面方向，避免形成圆圈）
+  function starShellOrigin(minR, maxR) {
+    const u = rand(-1, 1);
+    const phi = rand(0, Math.PI * 2);
+    const r = mix(minR, maxR, Math.pow(rng(), 0.7));
+    const s = Math.sqrt(Math.max(0, 1 - u * u));
+    return [r * s * Math.cos(phi), CONFIG.STAR_Y + r * u * 0.85, r * s * Math.sin(phi)];
+  }
+
+  // ---- 3.1 树冠（kind 0）并统计包络 ----
+  const ranges = {};
+  ranges.canopyStart = cursor;
+
+  const ENV_SEGS = 48;
+  const envBins = Array.from({ length: ENV_SEGS }, () => []);
+  function recordEnvelope(x, y, z) {
+    const f = (y - CONFIG.TREE_BASE_Y) / (CONFIG.TREE_TOP_Y - CONFIG.TREE_BASE_Y);
+    const bi = clamp(Math.floor(f * ENV_SEGS), 0, ENV_SEGS - 1);
+    envBins[bi].push(Math.hypot(x, z));
+  }
+
+  let allocated = 0;
+  for (let bi = 0; bi < branches.length; bi++) {
+    const br = branches[bi];
+    let count = bi === branches.length - 1
+      ? (nCanopyMain - allocated)
+      : Math.round(nCanopyMain * (br.w / totalWeight));
+    if (count < 0) count = 0;
+    allocated += count;
+
+    for (let k = 0; k < count; k++) {
+      const onSub = rng() < 0.72;
+      let s, px, py, pz, sigma;
+      if (onSub) {
+        const j = Math.floor(rng() * 10);
+        const s0 = 0.08 + 0.088 * j;
+        const sideSign = (j & 1) ? 1 : -1;
+        const subLen = 0.30 * br.L * (1.0 - s0) + 0.05;
+        const tSub = Math.pow(rng(), 0.78);
+        const subAngle = br.theta + sideSign * (56 * DEG);
+        const base = mainBranchPos(br.y0, br.theta, br.L, s0);
+        const dist = subLen * tSub;
+        px = base[0] + dist * Math.cos(subAngle);
+        pz = base[2] + dist * Math.sin(subAngle);
+        py = Math.max(-2.42, base[1] - 0.45 * subLen * tSub);
+        s = clamp(s0 + (dist * Math.cos(56 * DEG)) / Math.max(br.L, 0.05), 0.02, 1.0);
+        sigma = 0.018 * (1.0 - 0.6 * s) + 0.006;
+      } else {
+        s = Math.pow(rng(), 0.85);
+        const base = mainBranchPos(br.y0, br.theta, br.L, s);
+        px = base[0]; py = base[1]; pz = base[2];
+        sigma = 0.04 * (1.0 - 0.6 * s) + 0.006;
+      }
+      px += gauss() * sigma;
+      pz += gauss() * sigma;
+      py = Math.max(-2.42, py + gauss() * sigma * 2.4);
+
+      recordEnvelope(px, py, pz);
+
+      let col = lerpColorStops(CANOPY_STOPS, s);
+      if (br.h > 0.78) {
+        const tf = smoothstep(0.78, 1.0, br.h) * 0.32;
+        col = [mix(col[0], 1.0, tf), mix(col[1], 0.96, tf), mix(col[2], 0.88, tf)];
+      }
+      const rc = rng();
+      if (s > 0.88 && rc < 0.03) {
+        col = [1.0, 1.0, 1.0];
+      } else if (s > 0.75 && rc < 0.07) {
+        col = COL_CYAN_EDGE;
+      }
+
+      const tier = rng();
+      let sizePx, alpha;
+      if (tier < 0.88) {
+        sizePx = rand(1.5, 2.1); alpha = rand(0.17, 0.36);
+      } else if (tier < 0.98) {
+        sizePx = rand(2.3, 3.0); alpha = 0.50;
+      } else {
+        sizePx = rand(3.8, 5.5); alpha = rand(1.1, 1.8);
+      }
+
+      const nRand = rng(), mRand = rng();
+      const birth = 1.6 + 4.1 * clamp(0.60 * br.h + 0.22 * s + 0.18 * nRand, 0, 1);
+      const dur = 1.15 + 0.65 * mRand;
+      const orig = darkStarOrigin();
+      pushParticle(
+        px, py, pz, sizePx,
+        col[0], col[1], col[2], alpha,
+        birth, dur, rng(), 0,
+        br.y0, br.theta, br.L, s,
+        orig[0], orig[1], orig[2], rand(0, 0.12)
+      );
+    }
+  }
+
+  for (let k = 0; k < nCanopyFill; k++) {
+    const br = branches[Math.floor(rng() * branches.length)];
+    const s = rand(0.0, 0.75);
+    const base = mainBranchPos(br.y0, br.theta, br.L, s);
+    const px = base[0] + gauss() * 0.09;
+    const pz = base[2] + gauss() * 0.09;
+    const py = Math.max(-2.42, base[1] + gauss() * 0.09 * 2.4);
+    const birth = 1.6 + 4.1 * clamp(0.60 * br.h + 0.22 * s + 0.18 * rng(), 0, 1);
+    const dur = 1.15 + 0.65 * rng();
+    const orig = darkStarOrigin();
+    pushParticle(
+      px, py, pz, 2.2,
+      COL_FILL[0], COL_FILL[1], COL_FILL[2], 0.14,
+      birth, dur, rng(), 0,
+      br.y0, br.theta, br.L, s,
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+
+  for (let k = 0; k < nCanopyTip; k++) {
+    const tf = rng();
+    const py = mix(3.3, 4.45, tf);
+    const maxR = 0.36 * (1.0 - tf);
+    const r = maxR * Math.sqrt(rng());
+    const a = rand(0, Math.PI * 2);
+    const px = r * Math.cos(a), pz = r * Math.sin(a);
+    recordEnvelope(px, py, pz);
+    const col = lerpColorStops(CANOPY_STOPS, mix(0.65, 1.0, tf));
+    const h = clamp((py - CONFIG.TREE_BASE_Y) / CONFIG.TREE_HEIGHT, 0, 1);
+    const birth = 1.6 + 4.1 * clamp(0.60 * h + 0.22 + 0.18 * rng(), 0, 1);
+    const dur = 1.15 + 0.65 * rng();
+    const orig = darkStarOrigin();
+    pushParticle(
+      px, py, pz, rand(1.6, 2.4),
+      mix(col[0], 1.0, 0.25), mix(col[1], 0.98, 0.25), mix(col[2], 0.94, 0.25), 0.22,
+      birth, dur, rng(), 0,
+      py, a, r, 1.0,
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+  ranges.canopyCount = cursor - ranges.canopyStart;
+
+  // 计算 48 段 93% 分位树冠包络并平滑
+  const envRaw = new Float32Array(ENV_SEGS);
+  for (let i = 0; i < ENV_SEGS; i++) {
+    const arr = envBins[i];
+    if (arr.length > 0) {
+      arr.sort((a, b) => a - b);
+      envRaw[i] = arr[Math.min(arr.length - 1, Math.floor(arr.length * 0.93))];
+    } else {
+      const f = (i + 0.5) / ENV_SEGS;
+      envRaw[i] = 2.15 * Math.pow(1 - f, 0.9);
+    }
+  }
+  const envSmooth = new Float32Array(ENV_SEGS);
+  for (let pass = 0; pass < 3; pass++) {
+    const src = pass === 0 ? envRaw : envSmooth.slice();
+    for (let i = 0; i < ENV_SEGS; i++) {
+      const a = src[Math.max(0, i - 1)], b = src[i], c = src[Math.min(ENV_SEGS - 1, i + 1)];
+      envSmooth[i] = 0.25 * a + 0.5 * b + 0.25 * c;
+    }
+  }
+  function sampleEnvelope(y) {
+    const f = clamp((y - CONFIG.TREE_BASE_Y) / (CONFIG.TREE_TOP_Y - CONFIG.TREE_BASE_Y), 0, 0.9999);
+    const idx = f * (ENV_SEGS - 1);
+    const i0 = Math.floor(idx), i1 = Math.min(ENV_SEGS - 1, i0 + 1);
+    return mix(envSmooth[i0], envSmooth[i1], idx - i0);
+  }
+
+  // ---- 3.2 枝脉（kind 1）----
+  ranges.veinStart = cursor;
+  for (let bi = 0; bi < branches.length; bi++) {
+    const br = branches[bi];
+    for (let j = 0; j < 17; j++) {
+      const s = j / 16;
+      const p = mainBranchPos(br.y0, br.theta, br.L, s);
+      const birth = 3.2 + 2.4 * br.h;
+      pushParticle(
+        p[0], p[1], p[2], 2.0,
+        COL_VEIN[0], COL_VEIN[1], COL_VEIN[2], 0.55,
+        birth, 0.35, rng(), 1,
+        br.y0, br.theta, br.L, s,
+        0, 0, 0, 0
+      );
+    }
+  }
+  ranges.veinCount = cursor - ranges.veinStart;
+
+  // ---- 3.3 光带（kind 2，全画面唯一一条）----
+  ranges.ribbonStart = cursor;
+  const RIB_SAMPLES = 512;
+  const ribS = new Float32Array(RIB_SAMPLES + 1);
+  const ribArc = new Float32Array(RIB_SAMPLES + 1);
+  const RIB_TURNS = 3.25;
+  let accArc = 0, px0 = 0, py0 = 0, pz0 = 0;
+  for (let i = 0; i <= RIB_SAMPLES; i++) {
+    const s = i / RIB_SAMPLES;
+    const y = mix(4.5, -2.3, s);
+    const r = sampleEnvelope(y) * 1.07 + 0.06;
+    const ang = s * RIB_TURNS * Math.PI * 2;
+    const x = r * Math.cos(ang), z = r * Math.sin(ang);
+    if (i > 0) accArc += Math.hypot(x - px0, y - py0, z - pz0);
+    px0 = x; py0 = y; pz0 = z;
+    ribS[i] = s; ribArc[i] = accArc;
+  }
+  for (let i = 0; i <= RIB_SAMPLES; i++) ribArc[i] /= accArc;
+
+  function arcToS(uArc) {
+    let lo = 0, hi = RIB_SAMPLES;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (ribArc[mid] < uArc) lo = mid; else hi = mid;
+    }
+    const f = (uArc - ribArc[lo]) / Math.max(1e-6, ribArc[hi] - ribArc[lo]);
+    return mix(ribS[lo], ribS[hi], f);
+  }
+  function sToArc(s) {
+    const idx = clamp(s * RIB_SAMPLES, 0, RIB_SAMPLES);
+    const i0 = Math.floor(idx), i1 = Math.min(RIB_SAMPLES, i0 + 1);
+    return mix(ribArc[i0], ribArc[i1], idx - i0);
+  }
+  function ribbonTimeAtS(s) {
+    return 7.90 + 3.10 * (0.5 * s + 0.5 * sToArc(s));
+  }
+  function ribbonTimeAtY(y) {
+    const s = clamp((4.5 - y) / (4.5 - (-2.3)), 0, 1);
+    return ribbonTimeAtS(s);
+  }
+
+  function addRibbonParticles(count, type) {
+    for (let k = 0; k < count; k++) {
+      const uArc = rng();
+      const s = arcToS(uArc);
+      const yBase = mix(4.5, -2.3, s);
+      const rBase = sampleEnvelope(yBase) * 1.07 + 0.06;
+      const theta0 = s * RIB_TURNS * Math.PI * 2 + (type === 1 ? 0.38 : 0.0);
+      let dy = 0, dr = 0, sizePx = 1.8, alpha = 0.33, bandOff = 0;
+      if (type === 0) {
+        bandOff = gauss() * 0.045;
+        dy = bandOff;
+        dr = gauss() * 0.022;
+        if (rng() < 0.06) { sizePx = 4.0; alpha = 1.30; }
+        else { sizePx = rand(1.5, 2.2); alpha = rand(0.24, 0.42); }
+      } else if (type === 1) {
+        bandOff = gauss() * 0.018;
+        dy = bandOff;
+        dr = gauss() * 0.014;
+        sizePx = rand(1.4, 2.0);
+        alpha = rand(0.12, 0.22);
+      } else {
+        bandOff = rand(-0.16, 0.16);
+        dy = bandOff;
+        dr = rand(-0.16, 0.16);
+        sizePx = rand(1.4, 2.6);
+        alpha = rand(0.18, 0.45);
+      }
+      const r = rBase + dr;
+      const x = r * Math.cos(theta0), z = r * Math.sin(theta0), y = yBase + dy;
+      const col = lerpColorStops(RIBBON_STOPS, s);
+      const birth = ribbonTimeAtS(s);
+      pushParticle(
+        x, y, z, sizePx,
+        col[0], col[1], col[2], alpha,
+        birth, 0.30, rng(), 2,
+        s, theta0, bandOff, type,
+        0, 0, 0, rand(0, 0.08)
+      );
+    }
+  }
+  addRibbonParticles(nRibMain, 0);
+  addRibbonParticles(nRibSide, 1);
+  addRibbonParticles(nRibDust, 2);
+  ranges.ribbonCount = cursor - ranges.ribbonStart;
+
+  // ---- 3.4 灯球（kind 3）----
+  ranges.ornStart = cursor;
+  for (let i = 0; i < ornSpecs.length; i++) {
+    const sp = ornSpecs[i];
+    const litTime = ribbonTimeAtY(sp.y) + 0.06;
+    pushParticle(
+      sp.x, sp.y, sp.z, 6.0,
+      sp.col[0], sp.col[1], sp.col[2], 2.4,
+      litTime, 0.0, rng(), 3,
+      sp.idx, 0.0, sp.period, litTime,
+      0, 0, 0, 0
+    );
+    pushParticle(
+      sp.x, sp.y, sp.z, 20.0,
+      sp.col[0], sp.col[1], sp.col[2], 0.16,
+      litTime, 1.0, rng(), 3,
+      sp.idx, 0.0, sp.period, litTime,
+      1, 0, 0, 0
+    );
+    for (let j = 0; j < sp.nOrbit; j++) {
+      const phase = (j / sp.nOrbit) * Math.PI * 2 + rand(-0.2, 0.2);
+      const rad = rand(0.05, 0.10);
+      const elev = rand(-0.6, 0.6);
+      pushParticle(
+        sp.x, sp.y, sp.z, rand(1.6, 2.4),
+        sp.col[0], sp.col[1], sp.col[2], rand(0.45, 0.85),
+        litTime, 2.0, rng(), 3,
+        sp.idx, phase, sp.period, litTime,
+        2, rad, elev, rand(0, 0.12)
+      );
+    }
+  }
+  ranges.ornCount = cursor - ranges.ornStart;
+
+  // ---- 3.5 顶星（kind 4：四周三维星点直接汇聚成清晰五角星，无圆圈渐变）----
+  ranges.starStart = cursor;
+  const starVerts = [];
+  for (let i = 0; i < 10; i++) {
+    const a = Math.PI * 0.5 + i * Math.PI / 5;
+    const r = (i & 1) ? CONFIG.STAR_R * 0.414 : CONFIG.STAR_R;
+    starVerts.push([r * Math.cos(a), r * Math.sin(a)]);
+  }
+  function sampleStarEdge(scale, jitter) {
+    const seg = Math.floor(rng() * 10);
+    const a = starVerts[seg], b = starVerts[(seg + 1) % 10];
+    const t = rng();
+    const x = mix(a[0], b[0], t) * scale + gauss() * jitter;
+    const y = mix(a[1], b[1], t) * scale + gauss() * jitter;
+    const z = gauss() * jitter * 0.65;
+    return [x, y, z];
+  }
+  // 0 外描边（清晰锐利的五角星轮廓）
+  for (let i = 0; i < nStarOut; i++) {
+    const p = sampleStarEdge(1.0, 0.011);
+    const col = rng() < 0.5 ? COL_STAR_OUT1 : COL_STAR_OUT2;
+    const orig = starShellOrigin(0.9, 2.9);
+    pushParticle(
+      p[0], CONFIG.STAR_Y + p[1], p[2], rand(1.5, 2.2),
+      col[0], col[1], col[2], rand(0.32, 0.52),
+      6.55 + rand(0, 0.25), rand(0.85, 1.15), rng(), 4,
+      0, rng(), Math.hypot(p[0], p[1]), rand(1.2, 2.6),
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+  // 1 内描边
+  for (let i = 0; i < nStarIn; i++) {
+    const p = sampleStarEdge(0.56, 0.010);
+    const orig = starShellOrigin(0.8, 2.5);
+    pushParticle(
+      p[0], CONFIG.STAR_Y + p[1], p[2], rand(1.5, 2.1),
+      COL_STAR_OUT1[0], COL_STAR_OUT1[1], COL_STAR_OUT1[2], rand(0.30, 0.48),
+      6.55 + rand(0, 0.25), rand(0.85, 1.15), rng(), 4,
+      1, rng(), Math.hypot(p[0], p[1]), rand(1.4, 2.8),
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+  // 2 星芯（柔和收敛，不糊掉五角星尖角）
+  for (let i = 0; i < nStarCore; i++) {
+    const r = 0.16 * Math.pow(rng(), 1.6);
+    const a = rand(0, Math.PI * 2);
+    const z = gauss() * 0.03;
+    const orig = starShellOrigin(0.6, 2.2);
+    pushParticle(
+      r * Math.cos(a), CONFIG.STAR_Y + r * Math.sin(a), z, rand(1.8, 2.8),
+      COL_STAR_CORE[0], COL_STAR_CORE[1], COL_STAR_CORE[2], rand(0.35, 0.75),
+      6.60 + rand(0, 0.22), rand(0.80, 1.05), rng(), 4,
+      2, rng(), r, rand(1.5, 3.0),
+      orig[0], orig[1], orig[2], rand(0, 0.10)
+    );
+  }
+  // 3 轻柔星雾光晕（低强度细尘，不形成实心圆球）
+  for (let i = 0; i < nStarHalo; i++) {
+    const r = 0.65 * Math.pow(rng(), 1.1);
+    const a = rand(0, Math.PI * 2);
+    const orig = starShellOrigin(1.0, 3.0);
+    pushParticle(
+      r * Math.cos(a), CONFIG.STAR_Y + r * Math.sin(a), gauss() * 0.06, rand(2.2, 4.2),
+      COL_STAR_HALO[0], COL_STAR_HALO[1], COL_STAR_HALO[2], rand(0.04, 0.10),
+      6.65 + rand(0, 0.25), rand(0.85, 1.10), rng(), 4,
+      3, rng(), r, rand(1.0, 2.0),
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+  // 4 八条星芒（长短交替 1.5 / 0.8，6°/秒旋转）
+  const perRay = sc(60);
+  for (let rIdx = 0; rIdx < 8; rIdx++) {
+    const baseAng = rIdx * Math.PI * 0.25;
+    const maxLen = (rIdx & 1) ? 0.8 : 1.5;
+    for (let j = 0; j < perRay; j++) {
+      const f = (j + rng()) / perRay;
+      const dist = 0.14 + maxLen * f;
+      pushParticle(
+        0, CONFIG.STAR_Y, 0, mix(2.2, 1.1, f),
+        COL_STAR_CORE[0], COL_STAR_CORE[1], COL_STAR_CORE[2], mix(0.55, 0.06, f),
+        7.55, 0.35, rng(), 4,
+        4, baseAng, dist, 6.0 * DEG,
+        maxLen, f, 0, 0
+      );
+    }
+  }
+  // 5 柔和星尘微光脉冲（非几何圆圈：沿三维随机星芒方向飘散的细碎星屑）
+  const perRip = sc(120);
+  for (let ring = 0; ring < 2; ring++) {
+    for (let j = 0; j < perRip; j++) {
+      const u = rand(-0.65, 0.65);
+      const phi = rand(0, Math.PI * 2);
+      const s = Math.sqrt(Math.max(0, 1 - u * u));
+      pushParticle(
+        0, CONFIG.STAR_Y, 0, rand(1.2, 2.1),
+        COL_STAR_OUT1[0], COL_STAR_OUT1[1], COL_STAR_OUT1[2], rand(0.14, 0.30),
+        7.8, 3.4, rng(), 4,
+        5, phi, ring * 0.6 + rand(0, 0.85), rand(0.85, 1.45),
+        s * Math.cos(phi), u, s * Math.sin(phi), 0
+      );
+    }
+  }
+  ranges.starCount = cursor - ranges.starStart;
+
+  // ---- 3.6 雪地（kind 5）----
+  ranges.groundStart = cursor;
+  for (let i = 0; i < nSnowField; i++) {
+    const r = 9.0 * Math.sqrt(rng());
+    const a = rand(0, Math.PI * 2);
+    const x = r * Math.cos(a), z = r * Math.sin(a);
+    const y = CONFIG.GROUND_Y + rand(-0.02, 0.02);
+    const col = rng() < 0.9 ? COL_SNOW_W1 : COL_SNOW_CYAN;
+    const alpha = mix(0.45, 0.05, clamp(r / 9.0, 0, 1));
+    pushParticle(
+      x, y, z, rand(1.5, 2.4),
+      col[0], col[1], col[2], alpha,
+      0, 0, rng(), 5,
+      0, r, a, 0,
+      0, 0, 0, 0
+    );
+  }
+  for (let i = 0; i < nSnowMound; i++) {
+    const t = rng();
+    const r = mix(1.4, 2.6, t);
+    const a = rand(0, Math.PI * 2);
+    const bell = Math.sin(t * Math.PI);
+    const y = CONFIG.GROUND_Y + 0.06 * bell + rand(-0.015, 0.015);
+    const col = [mix(COL_MOUND_A[0], COL_MOUND_B[0], bell), mix(COL_MOUND_A[1], COL_MOUND_B[1], bell), mix(COL_MOUND_A[2], COL_MOUND_B[2], bell)];
+    pushParticle(
+      r * Math.cos(a), y, r * Math.sin(a), rand(1.8, 2.8),
+      col[0], col[1], col[2], 0.30,
+      0, 0, rng(), 5,
+      1, r, a, bell,
+      0, 0, 0, 0
+    );
+  }
+  for (let i = 0; i < nSnowGlint; i++) {
+    const r = 6.5 * Math.sqrt(rng());
+    const a = rand(0, Math.PI * 2);
+    pushParticle(
+      r * Math.cos(a), CONFIG.GROUND_Y + 0.02, r * Math.sin(a), rand(2.4, 4.0),
+      COL_SNOW_W2[0], COL_SNOW_W2[1], COL_SNOW_W2[2], rand(0.35, 0.85),
+      0, 0, rng(), 5,
+      2, r, a, 0,
+      0, 0, 0, 0
+    );
+  }
+  ranges.groundCount = cursor - ranges.groundStart;
+
+  // ---- 3.7 漫天飞雪（kind 6）----
+  ranges.snowStart = cursor;
+  function addSnowLayer(count, layer, sizeMin, sizeMax, aMin, aMax, spdMin, spdMax, zMin, zMax) {
+    for (let i = 0; i < count; i++) {
+      const col = rng() < 0.9 ? (rng() < 0.5 ? COL_SNOW_W1 : COL_SNOW_W2) : COL_SNOW_CYAN;
+      pushParticle(
+        rand(-11, 11), rand(-2.4, 11), rand(zMin, zMax), rand(sizeMin, sizeMax),
+        col[0], col[1], col[2], rand(aMin, aMax),
+        0, 0, rng(), 6,
+        rand(spdMin, spdMax), rand(0.08, 0.35), rand(0.4, 1.2), layer,
+        0, 0, 0, 0
+      );
+    }
+  }
+  addSnowLayer(nSnowFar,  0, 1.3, 1.8, 0.08, 0.22, 0.5, 0.8, -7.0, -1.5);
+  addSnowLayer(nSnowMid,  1, 2.2, 3.6, 0.30, 0.60, 0.8, 1.3, -2.0,  2.5);
+  addSnowLayer(nSnowNear, 2, 5.0, 9.0, 0.18, 0.36, 1.3, 1.8,  2.0,  4.5);
+  ranges.snowCount = cursor - ranges.snowStart;
+
+  // ---- 3.8 大散雪（kind 7）----
+  ranges.bokehStart = cursor;
+  for (let i = 0; i < nBokeh; i++) {
+    const col = rng() < 0.9 ? COL_SNOW_W1 : COL_SNOW_CYAN;
+    pushParticle(
+      rand(-10, 10), rand(-2.4, 10.5), rand(4.5, 7.5), rand(8.0, 20.0),
+      col[0], col[1], col[2], rand(0.05, 0.14),
+      0, 0, rng(), 7,
+      rand(0.9, 1.5), rand(0.12, 0.35), rand(0.4, 0.9), 3,
+      0, 0, 0, 0
+    );
+  }
+  ranges.bokehCount = cursor - ranges.bokehStart;
+
+  // ---- 3.9 远景星尘（kind 8，含 40 颗十字亮星）----
+  ranges.bgStart = cursor;
+  const nCross = 40;
+  const nBgPlain = Math.max(0, nBgDust - nCross * 5);
+  for (let i = 0; i < nBgPlain; i++) {
+    let x, y;
+    if (rng() < 0.333) {
+      const t = rand(-1, 1);
+      const perp = gauss() * 2.6;
+      x = t * 18.0 - perp * 0.55;
+      y = 4.0 + t * 8.5 + perp * 0.85;
+    } else {
+      x = rand(-20, 20);
+      y = rand(-6, 14);
+    }
+    const z = rand(-16, -5);
+    const cr = rng();
+    const col = cr < 0.7 ? COL_BG_1 : (cr < 0.9 ? COL_BG_2 : COL_BG_3);
+    pushParticle(
+      x, y, z, rand(1.1, 2.5),
+      col[0], col[1], col[2], rand(0.12, 0.48),
+      0, 0, rng(), 8,
+      0, 0, 0, 0,
+      0, 0, 0, 0
+    );
+  }
+  const crossOff = [[0, 0, 3.6, 0.95], [0.16, 0, 2.0, 0.55], [-0.16, 0, 2.0, 0.55], [0, 0.16, 2.0, 0.55], [0, -0.16, 2.0, 0.55]];
+  for (let i = 0; i < nCross; i++) {
+    const cx = rand(-17, 17), cy = rand(-1, 12.5), cz = rand(-14, -6);
+    const col = rng() < 0.8 ? COL_BG_1 : COL_BG_3;
+    const seed = rng();
+    for (let j = 0; j < 5; j++) {
+      pushParticle(
+        cx + crossOff[j][0], cy + crossOff[j][1], cz, crossOff[j][2],
+        col[0], col[1], col[2], crossOff[j][3],
+        0, 0, seed, 8,
+        1, j, 0, 0,
+        0, 0, 0, 0
+      );
+    }
+  }
+  ranges.bgCount = cursor - ranges.bgStart;
+
+  // ---- 3.10 星屑（kind 9：四周汇聚星光 18000 / 余韵 3640 / 单击池 360）----
+  ranges.dustStart = cursor;
+  // 四周汇聚星光（p3 = 0）：在树身周围柔和流淌、汇聚，无硬螺旋线与方块
+  for (let i = 0; i < nGuide; i++) {
+    const arm = i % 3;
+    const rRatio = rng();
+    const phase = rand(0, Math.PI * 2);
+    const orig = darkStarOrigin();
+    // 存入一个树身内部的柔和目标点
+    const hT = rng();
+    const radT = (2.1 * Math.pow(1 - hT, 0.85) + 0.15) * Math.sqrt(rng());
+    const angT = rand(0, Math.PI * 2);
+    const tx = radT * Math.cos(angT);
+    const ty = CONFIG.TREE_BASE_Y + hT * CONFIG.TREE_HEIGHT;
+    const tz = radT * Math.sin(angT);
+    pushParticle(
+      tx, ty, tz, rand(1.3, 2.4),
+      COL_BG_2[0], COL_BG_2[1], COL_BG_2[2], rand(0.22, 0.52),
+      0.0, 2.6, rng(), 9,
+      arm, rRatio, phase, 0,
+      orig[0], orig[1], orig[2], rand(0, 0.12)
+    );
+  }
+  // 余韵星屑（p3 = 1）
+  for (let i = 0; i < nAfterglow; i++) {
+    const r = rand(0.4, 3.8);
+    const a = rand(0, Math.PI * 2);
+    const y = rand(-2.2, 5.4);
+    const col = rng() < 0.7 ? COL_BG_1 : COL_STAR_OUT1;
+    pushParticle(
+      r * Math.cos(a), y, r * Math.sin(a), rand(1.2, 2.4),
+      col[0], col[1], col[2], rand(0.15, 0.42),
+      2.5, 1.0, rng(), 9,
+      r, a, rand(0.4, 1.2), 1,
+      0, 0, 0, 0
+    );
+  }
+  // 单击雪雾池 360 点（p3 = 2）
+  for (let slot = 0; slot < 10; slot++) {
+    for (let j = 0; j < 36; j++) {
+      const ang = (j / 36) * Math.PI * 2 + rand(-0.15, 0.15);
+      const spd = rand(0.5, 2.2);
+      const vz = rand(-0.8, 0.8);
+      const life = rand(0.8, 1.2);
+      pushParticle(
+        0, 0, 0, rand(2.2, 4.4),
+        COL_SNOW_W2[0], COL_SNOW_W2[1], COL_SNOW_W2[2], 0.9,
+        0, life, rng(), 9,
+        slot, ang, spd, 2,
+        Math.cos(ang) * spd, Math.sin(ang) * spd + 0.45, vz, 0
+      );
+    }
+  }
+  ranges.dustCount = cursor - ranges.dustStart;
+
+  // ---- 3.11 雪浪·雪雾（kind 10，6,000 点）----
+  ranges.waveStart = cursor;
+  for (let i = 0; i < nWaveMist; i++) {
+    const a = rand(0, Math.PI * 2);
+    const subType = i < nWaveMist * 0.45 ? 0 : 1;
+    const col = rng() < 0.85 ? COL_SNOW_W1 : COL_SNOW_CYAN;
+    pushParticle(
+      Math.cos(a), CONFIG.GROUND_Y + 0.03, Math.sin(a), rand(1.8, 3.6),
+      col[0], col[1], col[2], rand(0.25, 0.55),
+      0, 1.6, rng(), 10,
+      subType, a, rand(0.2, 1.0), rand(0, 1.0),
+      0, 0, 0, 0
+    );
+  }
+  ranges.waveCount = cursor - ranges.waveStart;
+
+  return { data, totalCount, ranges };
+}
+
+/* ==================== 4. WebGL 与着色器 ==================== */
+const canvas = document.getElementById('scene');
+const gl = canvas.getContext('webgl2', {
+  alpha: false, antialias: false, depth: false, stencil: false,
+  powerPreference: 'high-performance', preserveDrawingBuffer: false
+});
+
+function compileShader(glCtx, type, src) {
+  const sh = glCtx.createShader(type);
+  glCtx.shaderSource(sh, src);
+  glCtx.compileShader(sh);
+  if (!glCtx.getShaderParameter(sh, glCtx.COMPILE_STATUS)) {
+    console.error('Shader compile error:', glCtx.getShaderInfoLog(sh));
+    glCtx.deleteShader(sh);
+    return null;
+  }
+  return sh;
+}
+function createProgram(glCtx, vsSrc, fsSrc) {
+  const vs = compileShader(glCtx, glCtx.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(glCtx, glCtx.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return null;
+  const prog = glCtx.createProgram();
+  glCtx.attachShader(prog, vs);
+  glCtx.attachShader(prog, fs);
+  glCtx.linkProgram(prog);
+  if (!glCtx.getProgramParameter(prog, glCtx.LINK_STATUS)) {
+    console.error('Program link error:', glCtx.getProgramInfoLog(prog));
+    glCtx.deleteProgram(prog);
+    return null;
+  }
+  glCtx.deleteShader(vs);
+  glCtx.deleteShader(fs);
+  return prog;
+}
+
+const FULLSCREEN_VS = `#version 300 es
+precision highp float;
+out vec2 v_uv;
+void main() {
+  vec2 p = vec2((gl_VertexID & 1) * 2, (gl_VertexID >> 1) * 2);
+  v_uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const PARTICLE_VS = `#version 300 es
+precision highp float;
+
+layout(location=0) in vec4 a_pos;
+layout(location=1) in vec4 a_col;
+layout(location=2) in vec4 a_time;
+layout(location=3) in vec4 a_param;
+layout(location=4) in vec4 a_extra;
+
+uniform float u_time;
+uniform float u_clock;
+uniform mat4  u_viewProj;
+uniform mat4  u_model;
+uniform float u_dpr;
+uniform float u_refDepth;
+uniform float u_viewScale;
+uniform float u_flash;
+uniform float u_vortex;
+uniform float u_windX;
+uniform float u_gust;
+uniform float u_lag;
+uniform vec4  u_trail[8];
+uniform vec4  u_click[10];
+uniform float u_quality;
+uniform vec2  u_res;
+uniform vec2  u_pointer;
+uniform float u_maxPointSize;
+uniform float u_hdrScale;
+uniform float u_reduced;
+
+out vec3  v_col;
+out float v_alpha;
+out vec2  v_stretch;
+out float v_soft;
+
+float sstep(float e0, float e1, float x) {
+  float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+float smoother(float x) {
+  float t = clamp(x, 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+vec3 mainBranch(float y0, float th, float L, float s) {
+  float r = L * s;
+  float y = max(-2.42, y0 - L * (0.75 * s - 0.48 * s * s));
+  return vec3(r * cos(th), y, r * sin(th));
+}
+vec2 rot2(vec2 p, float a) {
+  float c = cos(a), s = sin(a);
+  return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+// 真正的 3D 球内随机散布（杜绝立方体方块与栅格伪影）
+vec3 sphereJitter(float s) {
+  float a = fract(sin(s * 127.1 + 1.3) * 43758.5453) * 6.2831853;
+  float z = fract(sin(s * 269.5 + 7.1) * 24634.6345) * 2.0 - 1.0;
+  float r = pow(fract(sin(s * 419.2 + 3.7) * 19283.4719), 0.3333);
+  float xy = sqrt(max(0.0, 1.0 - z * z));
+  return vec3(xy * cos(a), z, xy * sin(a)) * r;
+}
+float ribbonYAt(float t) {
+  float f = clamp((t - 7.90) / 3.10, 0.0, 1.0);
+  return mix(4.5, -2.3, f);
+}
+
+void main() {
+  float birth = a_time.x;
+  float dur   = a_time.y;
+  float seed  = a_time.z;
+  int   kind  = int(a_time.w + 0.5);
+
+  if (seed > u_quality && kind != 4 && kind != 3) {
+    gl_PointSize = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  float t = u_time - u_lag;
+  float clk = u_clock - u_lag;
+  if (t < 0.0) t += 24.0;
+  float isLag = step(0.001, u_lag);
+  float lagFade = u_lag > 0.09 ? 0.25 : (u_lag > 0.01 ? 0.5 : 1.0);
+
+  vec3 pos = a_pos.xyz;
+  float sz = a_pos.w;
+  vec3 col = a_col.rgb;
+  float alpha = a_col.a;
+  v_stretch = vec2(1.0, 0.0);
+  v_soft = 1.0;
+
+  bool useModel = true;
+  float parallaxPx = 0.0;
+  bool interactiveSnow = false;
+
+  // -------- KIND 0: 树冠（四周漫天星光点柔和汇聚凝结成树）--------
+  if (kind == 0) {
+    float y0 = a_param.x, th = a_param.y, L = a_param.z, s = a_param.w;
+    float h = clamp((y0 + 2.4) / 6.8, 0.0, 1.0);
+    float bTime = birth + a_extra.w;
+    float rawK = (t - bTime) / max(dur, 0.01);
+    float k = smoother(rawK);
+    float leave = 20.60 + 1.2 * (1.0 - h) + 0.45 * fract(seed * 19.73);
+
+    if (isLag > 0.5 && (rawK <= 0.01 || rawK >= 0.99)) {
+      gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return;
+    }
+
+    vec3 darkPos = a_extra.xyz;
+    darkPos.xz = rot2(darkPos.xz, clk * 0.12);
+    darkPos.y += 0.15 * sin(clk * 0.6 + seed * 19.0);
+
+    if (t < bTime) {
+      // 起飞前：分布在四周广阔夜空中的星光点，轻盈闪烁等待汇聚
+      pos = darkPos;
+      sz = mix(1.2, 2.0, fract(seed * 17.3));
+      float tw = 0.7 + 0.3 * sin(clk * (1.5 + 2.0 * seed) + seed * 40.0);
+      alpha = 0.14 * tw;
+      col = vec3(0.76, 0.89, 1.0);
+      useModel = false;
+      if (t > 23.35) alpha *= sstep(23.35, 24.0, t);
+    } else if (t < leave) {
+      if (k < 1.0) {
+        // 从四周各自的星光位置顺着柔和气流弧线向树身目标点汇聚，无硬螺旋线、无方块
+        float arc = sin(3.14159265 * k);
+        float swirl = (1.1 + 0.9 * fract(seed * 5.7)) * (1.0 - k) * arc;
+        vec3 basePos = mix(darkPos, a_pos.xyz, k);
+        basePos.xz = rot2(basePos.xz, swirl);
+        basePos.y += (0.45 + 0.35 * seed) * arc * (1.0 - 0.5 * k);
+        basePos += sphereJitter(seed) * (0.55 * arc * (1.0 - k));
+        pos = basePos;
+
+        col = mix(vec3(0.92, 0.97, 1.0), col, sstep(0.45, 1.0, k));
+        sz *= mix(1.45, 1.0, k);
+        alpha = mix(0.28, a_col.a, sstep(0.0, 0.75, k)) * (1.0 + 0.35 * arc);
+      } else {
+        float dtSettle = t - (bTime + dur);
+        if (dtSettle < 0.25) {
+          float damp = exp(-14.0 * dtSettle) * sin(24.0 * dtSettle) * 0.06;
+          pos += normalize(a_pos.xyz + vec3(0.001, 0.0, 0.001)) * damp * L;
+          if (s > 0.9) alpha *= (1.0 + 0.8 * (1.0 - dtSettle / 0.25));
+        }
+        if (u_reduced < 0.5) {
+          float sway = 0.025 * s * s * sin(1.6 * clk + 2.0 * th + 9.0 * h);
+          pos.y += sway;
+          pos.x += 0.010 * sin(clk * 1.1 + seed * 31.4);
+          pos.z += 0.010 * cos(clk * 1.3 + seed * 17.2);
+          alpha *= (1.0 + 0.10 * sin(clk * 1.25 + h * 2.4));
+          if (a_col.a > 1.0) {
+            alpha *= (0.65 + 0.55 * sin(clk * (2.5 + 3.0 * seed) + seed * 50.0));
+          }
+        }
+        if (t > 7.90 && t < 11.50) {
+          float hy = ribbonYAt(t);
+          float distY = abs(pos.y - hy);
+          float boost = exp(-distY * distY * 3.5) * sstep(11.5, 11.0, t);
+          alpha *= (1.0 + 0.30 * boost);
+        }
+      }
+    } else {
+      float age = t - leave;
+      if (age < 1.15) {
+        float fade = 1.0 - sstep(0.0, 1.10, age);
+        pos.xz = rot2(pos.xz, 0.6 * age) * (1.0 + 0.9 * age);
+        pos.x += 1.6 * age + 0.9 * age * age;
+        pos.y += 0.5 * age;
+        col = mix(col, vec3(0.95, 0.98, 1.0), sstep(0.0, 0.6, age));
+        sz *= mix(1.0, 1.5, sstep(0.0, 1.1, age));
+        alpha *= fade;
+      } else if (t > 23.35) {
+        pos = darkPos;
+        sz = 1.2;
+        col = vec3(0.75, 0.87, 1.0);
+        alpha = 0.12 * sstep(23.35, 24.0, t);
+        useModel = false;
+      } else {
+        alpha = 0.0;
+      }
+    }
+  }
+
+  // -------- KIND 1: 枝脉 --------
+  else if (kind == 1) {
+    float y0 = a_param.x, s = a_param.w;
+    float h = clamp((y0 + 2.4) / 6.8, 0.0, 1.0);
+    float leave = 20.60 + 1.2 * (1.0 - h) + 0.3 * seed;
+    float dtV = t - birth;
+    float head = dtV / max(dur, 0.01);
+    if (dtV < 0.0 || s > head) {
+      alpha = 0.0;
+    } else if (t < leave) {
+      float flash = exp(-abs(head - s) * 10.0) * sstep(1.4, 0.0, head - s);
+      alpha *= (0.30 + 1.10 * flash);
+    } else {
+      float age = t - leave;
+      float fade = 1.0 - sstep(0.0, 0.9, age);
+      pos.x += 1.6 * age + 0.8 * age * age;
+      pos.y += 0.5 * age;
+      alpha *= 0.30 * fade;
+    }
+  }
+
+  // -------- KIND 2: 光带 --------
+  else if (kind == 2) {
+    float s = a_param.x, type = a_param.w;
+    float dtR = t - birth;
+    float leave = 20.50 + 0.70 * (1.0 - s);
+    if (isLag > 0.5 && (dtR <= 0.01 || dtR >= 0.35)) {
+      gl_PointSize = 0.0; gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return;
+    }
+    if (dtR < 0.0) {
+      alpha = 0.0;
+    } else if (t < leave) {
+      float revAng = (u_reduced < 0.5) ? (-clk * 0.14835) : 0.0;
+      pos.xz = rot2(pos.xz, revAng);
+      alpha *= (0.78 + 0.28 * sin(s * 24.0 + clk * 1.4));
+      if (dtR < 0.30) {
+        float hf = 1.0 - dtR / 0.30;
+        col = mix(col, vec3(1.0), hf);
+        sz *= mix(1.0, 1.6, hf);
+        alpha *= mix(1.0, 2.2, hf);
+      } else if (t > 11.10 && u_reduced < 0.5) {
+        float pulseS = fract((clk - 11.10) / 2.4);
+        float dP = abs(s - pulseS);
+        float pulse = exp(-dP * dP * 180.0);
+        alpha *= (1.0 + 1.3 * pulse);
+        col = mix(col, vec3(1.0, 0.98, 0.92), 0.5 * pulse);
+      }
+      if (type > 1.5 && u_reduced < 0.5) {
+        pos.y += 0.03 * sin(clk * 1.5 + seed * 25.0);
+        alpha *= (0.6 + 0.4 * sin(clk * 3.0 + seed * 40.0));
+      }
+    } else {
+      float age = t - leave;
+      float fade = 1.0 - sstep(0.0, 1.0, age);
+      float revAng = -clk * 0.14835 + age * 1.8;
+      pos.xz = rot2(pos.xz, revAng) * (1.0 + 1.3 * age);
+      pos.x += 1.8 * age + 0.9 * age * age;
+      pos.y += 0.6 * age;
+      col = mix(col, vec3(0.95, 0.98, 1.0), sstep(0.0, 0.5, age));
+      alpha *= fade;
+    }
+  }
+
+  // -------- KIND 3: 灯球 --------
+  else if (kind == 3) {
+    float idx = a_param.x, phase = a_param.y, period = a_param.z, litT = a_param.w;
+    float role = a_extra.x;
+    float offT = 20.70 + 0.60 * fract(idx * 0.618034);
+    float h = clamp((pos.y + 2.4) / 6.8, 0.0, 1.0);
+    float appear = 2.6 + 3.8 * h;
+    if (t < appear) {
+      alpha = 0.0;
+    } else if (t < litT) {
+      float pre = litT - t;
+      if (role > 1.5) {
+        float rad = a_extra.y;
+        float shrink = pre < 0.10 ? mix(0.2, 1.0, pre / 0.10) : 1.0;
+        float a = phase + clk * 1.5;
+        pos += vec3(cos(a) * rad * shrink, a_extra.z * rad * shrink, sin(a) * rad * shrink);
+        col = vec3(0.165, 0.247, 0.40);
+        alpha = 0.25 * sstep(appear, appear + 0.4, t);
+      } else if (role < 0.5) {
+        col = vec3(0.165, 0.247, 0.40);
+        alpha = 0.25 * sstep(appear, appear + 0.4, t);
+      } else {
+        alpha = 0.0;
+      }
+    } else if (t < offT) {
+      float dLit = t - litT;
+      float burst = 1.0 + 2.0 * exp(-8.0 * dLit);
+      float breath = (u_reduced < 0.5) ? (0.85 + 0.22 * sin(clk * 6.2831853 / period + idx)) : 1.0;
+      float slot = floor(clk / 0.9);
+      float pick = floor(fract(sin(slot * 91.7) * 43758.5453) * 360.0);
+      float pop = (abs(pick - idx) < 0.5 && t > 11.1) ? (1.0 + 1.1 * exp(-6.0 * fract(clk / 0.9) * 0.9)) : 1.0;
+      if (role > 1.5) {
+        float rad = a_extra.y * (1.0 + 0.45 * exp(-6.0 * dLit));
+        float a = phase + clk * 1.6;
+        pos += vec3(cos(a) * rad, a_extra.z * rad, sin(a) * rad);
+      }
+      alpha *= burst * breath * pop;
+    } else {
+      float age = t - offT;
+      float fade = 1.0 - sstep(0.0, 0.5, age);
+      pos.x += 1.4 * age; pos.y += 0.35 * age;
+      alpha *= fade;
+    }
+  }
+
+  // -------- KIND 4: 顶星（四周三维星点直接汇聚成五角星，无圆圈渐变）--------
+  else if (kind == 4) {
+    int part = int(a_param.x + 0.5);
+    float leave = 21.00 + 0.90 * seed;
+    if (t < birth) {
+      alpha = 0.0;
+    } else if (t < leave) {
+      float pulse = (u_reduced < 0.5) ? (1.0 + 0.14 * sin((clk - 7.8) * 6.2831853 / 1.7)) : 1.0;
+      float clickBoost = 0.0;
+      for (int ci = 0; ci < 10; ci++) {
+        float ct = u_clock - u_click[ci].z;
+        if (u_click[ci].w > 0.0 && ct >= 0.0 && ct < 0.6) {
+          clickBoost += 0.35 * exp(-ct * 6.0);
+        }
+      }
+
+      if (part <= 3) {
+        // 四周三维星点丝滑汇聚到五角星轮廓上
+        float rawK = clamp((t - birth) / max(dur, 0.01), 0.0, 1.0);
+        float k = smoother(rawK);
+        float arc = sin(3.14159265 * k);
+        vec3 orig = a_extra.xyz;
+        vec3 cur = mix(orig, pos, k);
+        vec3 rel = cur - vec3(0.0, 4.95, 0.0);
+        rel.xz = rot2(rel.xz, (1.0 - k) * a_param.w * arc);
+        pos = vec3(0.0, 4.95, 0.0) + rel;
+
+        // 落定瞬间轻微璀璨闪耀
+        float settleFlash = exp(-abs(t - 7.75) * 7.0);
+        alpha *= mix(0.20, 1.0, sstep(0.0, 0.75, k)) * (pulse + clickBoost + 0.65 * settleFlash);
+        sz *= mix(1.25, 1.0, k);
+      } else if (part == 4) {
+        // 8 条纤细星芒在五角星成形后自然伸展并缓慢旋转
+        float grow = smoother((t - birth) / max(dur, 0.01));
+        float ang = a_param.y + ((u_reduced < 0.5) ? clk * a_param.w : 0.0);
+        float dist = a_param.z * grow;
+        pos = vec3(dist * cos(ang), 4.95 + dist * sin(ang), 0.0);
+        alpha *= grow * (pulse + clickBoost);
+      } else {
+        // 柔和星尘微光脉冲（非几何圆圈：沿三维随机方向飘散的细碎星光）
+        if (t < 7.80) {
+          alpha = 0.0;
+        } else {
+          float phase = fract((clk - 7.80 + a_param.z) / 3.4);
+          vec3 dir = a_extra.xyz;
+          float rad = mix(0.28, a_param.w, phase);
+          pos = vec3(0.0, 4.95, 0.0) + dir * rad;
+          pos.xz = rot2(pos.xz, phase * 0.4);
+          alpha *= sin(phase * 3.14159265) * (1.0 - phase * 0.55);
+        }
+      }
+    } else {
+      float age = t - leave;
+      float fade = 1.0 - sstep(0.0, 1.0, age);
+      pos.x += 1.8 * age + 0.9 * age * age + (seed - 0.5) * 1.2 * age;
+      pos.y += 0.6 * age + (fract(seed * 7.3) - 0.5) * age;
+      col = mix(col, vec3(0.95, 0.98, 1.0), sstep(0.0, 0.5, age));
+      alpha *= fade;
+    }
+  }
+
+  // -------- KIND 5: 雪地 --------
+  else if (kind == 5) {
+    float sub = a_param.x, r = a_param.y;
+    useModel = (sub > 0.5 && sub < 1.5);
+    if (sub > 1.5 && u_reduced < 0.5) {
+      alpha *= (0.35 + 0.65 * pow(0.5 + 0.5 * sin(clk * (1.8 + 2.5 * seed) + seed * 40.0), 3.0));
+    }
+    if (sub > 0.5 && sub < 1.5) {
+      float dtHit = t - 2.55;
+      if (dtHit > 0.0 && dtHit < 0.9) {
+        float w = exp(-dtHit * 4.5);
+        col = mix(col, vec3(1.0, 0.85, 0.55), w * sin(dtHit * 7.0));
+        alpha *= (1.0 + 1.4 * w);
+      }
+    }
+    for (int ci = 0; ci < 10; ci++) {
+      float ct = u_clock - u_click[ci].z;
+      if (u_click[ci].w > 0.0 && ct >= 0.0 && ct < 1.4) {
+        float ringR = mix(0.3, 4.5, ct / 1.4);
+        float dRing = abs(r - ringR);
+        alpha += 0.45 * exp(-dRing * dRing * 6.0) * (1.0 - ct / 1.4);
+      }
+    }
+  }
+
+  // -------- KIND 6 & 7: 漫天飞雪与大散雪 --------
+  else if (kind == 6 || kind == 7) {
+    useModel = false;
+    interactiveSnow = true;
+    float spd = a_param.x, amp = a_param.y, freq = a_param.z, layer = a_param.w;
+    float layerK = layer < 0.5 ? 0.55 : (layer < 1.5 ? 1.0 : (layer < 2.5 ? 1.35 : 1.65));
+    parallaxPx = layer < 0.5 ? 10.0 : (layer < 1.5 ? 20.0 : (layer < 2.5 ? 28.0 : 36.0));
+
+    float y = -2.4 + mod(pos.y + 2.4 - spd * clk + u_gust * 0.65 * sin(seed * 12.0), 13.4);
+    float sway = amp * sin(clk * freq * 6.2831853 + seed * 31.4);
+    float x = mod(pos.x + u_windX * layerK + sway + 11.0, 22.0) - 11.0;
+    pos = vec3(x, y, pos.z);
+
+    float rAxis = length(pos.xz);
+    if (u_vortex > 0.001 && rAxis < 3.2) {
+      float vf = (1.0 - rAxis / 3.2) * u_vortex;
+      pos.xz = rot2(pos.xz, vf * (1.8 + 0.8 * seed));
+    }
+
+    if (layer > 0.5) {
+      float vx = (0.75 + 3.5 * u_gust) * layerK;
+      float vy = -spd;
+      float ang = atan(vy, vx);
+      float aspect = (kind == 7) ? 1.8 : 3.0;
+      v_stretch = vec2(aspect, ang);
+      sz *= aspect;
+      if (kind == 7) v_soft = 0.7;
+    }
+  }
+
+  // -------- KIND 8: 远景星尘 --------
+  else if (kind == 8) {
+    useModel = false;
+    parallaxPx = 12.0;
+    interactiveSnow = true;
+    if (u_reduced < 0.5) {
+      alpha *= (0.65 + 0.35 * sin(clk * (0.6 + 1.4 * seed) + seed * 60.0));
+    }
+    alpha *= (1.0 + 0.35 * u_flash);
+  }
+
+  // -------- KIND 9: 四周引路星光 / 余韵 / 单击雪雾池 --------
+  else if (kind == 9) {
+    float p3 = a_param.w;
+    if (p3 < 0.5) {
+      // 四周星光点柔和向树身区域旋聚流动（彻底取消死板螺旋线与方块）
+      useModel = false;
+      vec3 darkPos = a_extra.xyz;
+      darkPos.xz = rot2(darkPos.xz, clk * 0.14);
+
+      if (t < 3.40) {
+        float startT = 0.05 + 0.65 * a_param.y;
+        float k = smoother((t - startT) / 2.20);
+        float arc = sin(3.14159265 * k);
+        vec3 cur = mix(darkPos, a_pos.xyz, k);
+        cur.xz = rot2(cur.xz, (1.2 + 0.8 * seed) * arc);
+        cur += sphereJitter(seed) * (0.45 * arc);
+        pos = cur;
+
+        float fadeOut = 1.0 - sstep(2.20, 3.35, t);
+        float tw = 0.75 + 0.25 * sin(clk * 3.0 + a_param.z);
+        col = mix(vec3(0.68, 0.88, 1.0), vec3(0.95, 0.98, 1.0), arc * 0.7);
+        alpha = mix(0.16, 0.62, arc) * a_col.a * tw * fadeOut;
+        sz = mix(1.2, a_pos.w * 1.15, arc);
+      } else if (t > 23.35) {
+        pos = darkPos;
+        sz = 1.2;
+        col = vec3(0.75, 0.87, 1.0);
+        alpha = 0.12 * sstep(23.35, 24.0, t);
+      } else {
+        alpha = 0.0;
+      }
+    } else if (p3 < 1.5) {
+      useModel = true;
+      float vis = sstep(2.5, 4.5, t) * (1.0 - sstep(21.2, 22.8, t));
+      pos.y += 0.18 * sin(clk * a_param.z + seed * 20.0);
+      pos.xz = rot2(pos.xz, clk * 0.15);
+      alpha *= vis * (0.55 + 0.45 * sin(clk * 2.2 + seed * 40.0));
+    } else {
+      useModel = false;
+      int slot = int(a_param.x + 0.5);
+      vec4 cInfo = u_click[slot];
+      float age = u_clock - cInfo.z;
+      if (cInfo.w <= 0.0 || age < 0.0 || age > dur) {
+        alpha = 0.0;
+      } else {
+        vec2 ndc = cInfo.xy * 2.0 - 1.0;
+        vec3 base = vec3(ndc.x * 5.2, ndc.y * 3.8 + 1.05, 1.5);
+        vec3 vel = a_extra.xyz;
+        pos = base + vel * age + vec3(0.0, -0.4 * age * age, 0.0);
+        alpha *= (1.0 - age / dur);
+      }
+    }
+  }
+
+  // -------- KIND 10: 雪浪·雪雾 --------
+  else if (kind == 10) {
+    useModel = false;
+    float sub = a_param.x, ang = a_param.y, rSeed = a_param.z, rnd = a_param.w;
+    alpha = 0.0;
+    if (sub < 0.5) {
+      if (t >= 0.10 && t < 1.95) {
+        float ph = fract((t - 0.10) / 0.32);
+        float rad = mix(0.2, 3.4, ph) + (rnd - 0.5) * 0.18;
+        pos = vec3(rad * cos(ang), -2.42 + 0.04 * sin(ph * 3.14159), rad * sin(ang));
+        alpha = a_col.a * sin(ph * 3.14159) * (1.0 - sstep(1.65, 1.95, t));
+      } else if (t >= 2.55 && t < 3.65) {
+        float ph = (t - 2.55) / 1.10;
+        float rad = mix(0.3, 3.8, ph) + (rnd - 0.5) * 0.20;
+        pos = vec3(rad * cos(ang), -2.41 + 0.07 * sin(ph * 3.14159), rad * sin(ang));
+        col = mix(vec3(1.0, 0.90, 0.65), vec3(0.88, 0.95, 1.0), ph);
+        alpha = a_col.a * 1.6 * sin(ph * 3.14159);
+      } else if (t >= 11.00 && t < 12.60) {
+        float ph = (t - 11.00) / 1.60;
+        float rad = mix(0.4, 4.2, ph) + (rnd - 0.5) * 0.22;
+        pos = vec3(rad * cos(ang), -2.40 + 0.09 * sin(ph * 3.14159), rad * sin(ang));
+        col = mix(vec3(1.0, 0.92, 0.70), vec3(0.65, 0.92, 1.0), ph);
+        alpha = a_col.a * 1.7 * sin(ph * 3.14159);
+      }
+    } else {
+      if (t >= 11.00 && t < 12.80) {
+        float ph = (t - 11.00) / 1.80;
+        float rad = mix(0.5, 3.8, rSeed) + ph * 0.6;
+        pos = vec3(rad * cos(ang + ph * 0.5), -2.42 + ph * (0.9 + 1.2 * rnd), rad * sin(ang + ph * 0.5));
+        alpha = a_col.a * sin(ph * 3.14159);
+      } else if (t >= 20.50 && t < 22.60) {
+        float ph = (t - 20.50) / 2.10;
+        float rad = mix(0.4, 4.5, rSeed);
+        pos = vec3(rad * cos(ang) + ph * (2.5 + 2.0 * rnd), -2.42 + ph * (1.2 + 1.5 * rnd), rad * sin(ang));
+        alpha = a_col.a * 1.3 * sin(ph * 3.14159);
+      }
+    }
+  }
+
+  alpha *= lagFade;
+  if (alpha <= 0.002) {
+    gl_PointSize = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  vec4 worldPos = useModel ? (u_model * vec4(pos, 1.0)) : vec4(pos, 1.0);
+  if (kind == 0 || kind == 1 || kind == 2 || kind == 3) {
+    float depthDim = mix(0.35, 1.0, sstep(-2.0, 1.6, worldPos.z));
+    alpha *= depthDim;
+  }
+
+  vec4 clip = u_viewProj * worldPos;
+  if (clip.w <= 0.1) {
+    gl_PointSize = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
+  if (parallaxPx > 0.0 && u_reduced < 0.5) {
+    vec2 shiftNdc = u_pointer * (parallaxPx * 2.0 / u_res);
+    clip.xy += shiftNdc * clip.w;
+  }
+
+  if (interactiveSnow) {
+    vec2 scrPx = (clip.xy / clip.w * 0.5 + 0.5) * u_res;
+    vec2 disp = vec2(0.0);
+    for (int ti = 0; ti < 8; ti++) {
+      vec4 tr = u_trail[ti];
+      float age = u_clock - tr.z;
+      if (tr.w > 0.0 && age >= 0.0 && age < 0.75) {
+        vec2 diff = scrPx - tr.xy;
+        float d = length(diff);
+        if (d < 90.0 && d > 0.5) {
+          float fall = (1.0 - d / 90.0);
+          float decay = exp(-age * 4.2) * tr.w;
+          vec2 dir = diff / d;
+          vec2 swirl = vec2(-dir.y, dir.x);
+          disp += (dir * 28.0 + swirl * 22.0) * fall * fall * decay;
+        }
+      }
+    }
+    clip.xy += (disp * 2.0 / u_res) * clip.w;
+  }
+
+  float pSize = sz * u_dpr * (u_refDepth / clip.w) * u_viewScale;
+  gl_PointSize = clamp(pSize, 1.0, u_maxPointSize);
+  gl_Position = clip;
+  v_col = col;
+  v_alpha = alpha * u_hdrScale;
+}`;
+
+const PARTICLE_FS = `#version 300 es
+precision highp float;
+
+in vec3  v_col;
+in float v_alpha;
+in vec2  v_stretch;
+in float v_soft;
+
+out vec4 fragColor;
+
+void main() {
+  if (v_alpha <= 0.001) discard;
+  vec2 uv = gl_PointCoord - 0.5;
+  if (v_stretch.x > 1.01) {
+    float c = cos(-v_stretch.y), s = sin(-v_stretch.y);
+    vec2 r = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
+    r.y *= v_stretch.x;
+    uv = r;
+  }
+  float d = length(uv);
+  if (d >= 0.5) discard;
+  float k = mix(8.0, 12.0, v_soft);
+  float a = exp(-k * d * d) * (1.0 - smoothstep(0.4, 0.5, d));
+  float outA = a * v_alpha;
+  fragColor = vec4(v_col * outA, outA);
+}`;
+
+/* ==================== 5. 夜空背景着色器 ==================== */
+const SKY_FS = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform float u_clock;
+uniform float u_flash;
+uniform vec2  u_res;
+uniform vec2  u_pointer;
+uniform float u_reduced;
+
+out vec4 fragColor;
+
+float hash(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 5; i++) {
+    v += a * noise(p);
+    p = m * p * 2.02;
+    a *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  vec2 uv = v_uv;
+  if (u_reduced < 0.5) {
+    uv += u_pointer * (4.0 / u_res);
+  }
+  float aspect = u_res.x / max(u_res.y, 1.0);
+  vec2 p = (uv - 0.5) * vec2(aspect, 1.0) * 2.4;
+  float flow = (u_reduced < 0.5) ? (u_clock * 0.010) : 0.0;
+
+  vec2 q = vec2(fbm(p + vec2(flow, -flow * 0.6)), fbm(p + vec2(5.2 - flow * 0.5, 1.3)));
+  float n = fbm(p + 1.8 * q + vec2(flow * 0.8, flow * 0.4));
+  float ridge = 1.0 - abs(n * 2.0 - 1.0);
+
+  vec3 cBase   = vec3(0.012, 0.024, 0.059);
+  vec3 cCloud1 = vec3(0.027, 0.071, 0.157);
+  vec3 cCloud2 = vec3(0.039, 0.102, 0.200);
+  vec3 cFog    = vec3(0.055, 0.165, 0.267);
+  vec3 cPurp   = vec3(0.071, 0.059, 0.188);
+  vec3 cSilk   = vec3(0.110, 0.227, 0.416);
+
+  vec3 col = mix(cBase, cCloud1, smoothstep(0.25, 0.65, n));
+  col = mix(col, cCloud2, smoothstep(0.50, 0.85, n) * 0.7);
+  col = mix(col, cPurp, smoothstep(0.55, 0.90, q.y) * 0.35);
+  col += cFog * pow(max(ridge, 0.0), 4.0) * 0.22;
+
+  float bandD = abs((uv.x - 0.5) * 0.72 - (uv.y - 0.5) * 0.95);
+  float milky = exp(-bandD * bandD * 14.0) * (0.45 + 0.55 * n);
+  col += cSilk * milky * 0.22;
+
+  vec2 glowC = vec2(0.5, 0.70);
+  float glowR = min(0.5 * u_res.y, 0.7 * u_res.x);
+  float dGlow = length((uv - glowC) * u_res) / max(glowR, 1.0);
+  col += cSilk * exp(-dGlow * dGlow * 2.2) * 0.32;
+
+  col *= (1.0 + 0.45 * u_flash);
+  float cap = 0.15 * (1.0 + 0.45 * u_flash);
+  float lum = max(col.r, max(col.g, col.b));
+  if (lum > cap) col *= (cap / lum);
+
+  fragColor = vec4(col, 1.0);
+}`;
+
+/* ==================== 6. 后期合成着色器 ==================== */
+const THRESHOLD_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() {
+  vec3 c = texture(u_tex, v_uv).rgb;
+  float br = max(c.r, max(c.g, c.b));
+  float soft = smoothstep(0.35, 0.85, br) * max(br - 0.55, 0.0) / max(br, 1e-4);
+  fragColor = vec4(c * soft, 1.0);
+}`;
+
+const BLUR_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_dir;
+out vec4 fragColor;
+void main() {
+  vec3 s = texture(u_tex, v_uv).rgb * 0.227027;
+  s += texture(u_tex, v_uv + u_dir * 1.384615).rgb * 0.316216;
+  s += texture(u_tex, v_uv - u_dir * 1.384615).rgb * 0.316216;
+  s += texture(u_tex, v_uv + u_dir * 3.230769).rgb * 0.070270;
+  s += texture(u_tex, v_uv - u_dir * 3.230769).rgb * 0.070270;
+  fragColor = vec4(s, 1.0);
+}`;
+
+const COMPOSITE_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_sky;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform float u_clock;
+uniform float u_hdrRestore;
+out vec4 fragColor;
+void main() {
+  vec3 sky   = texture(u_sky, v_uv).rgb;
+  vec3 scene = texture(u_scene, v_uv).rgb * u_hdrRestore;
+  vec3 bloom = texture(u_bloom, v_uv).rgb * u_hdrRestore;
+
+  vec3 light  = scene + bloom * 0.9;
+  vec3 mapped = 1.0 - exp(-1.15 * light);
+  vec3 color  = sky + (1.0 - sky) * mapped;
+
+  vec2 d = v_uv - 0.5;
+  float vig = 1.0 - dot(d, d) * 0.42;
+  color *= clamp(vig, 0.72, 1.0);
+
+  float grain = fract(sin(dot(v_uv * 1024.0 + fract(u_clock), vec2(12.9898, 78.233))) * 43758.5453);
+  color += (grain - 0.5) * 0.022;
+
+  fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+}`;
+
+/* ==================== 7. 时间线状态 ==================== */
+const timeline = {
+  clock: REDUCED_MOTION ? 14.0 : 0.0,
+  t: REDUCED_MOTION ? 14.0 : 0.0,
+  windX: 0.0,
+  gust: 0.0,
+  vortex: 0.0,
+  flash: 0.0,
+  lastStage: -1
+};
+
+function updateTimeline(dt) {
+  if (REDUCED_MOTION) {
+    timeline.clock = 14.0;
+    timeline.t = 14.0;
+    timeline.gust = 0.0;
+    timeline.vortex = 0.0;
+    timeline.flash = 0.0;
+    return;
+  }
+  timeline.clock += dt;
+  const t = timeline.clock % CONFIG.CYCLE;
+  timeline.t = t;
+
+  if (t >= 20.50 && t <= 21.60) {
+    timeline.gust = Math.sin(((t - 20.50) / 1.10) * Math.PI);
+  } else {
+    timeline.gust = 0.0;
+  }
+
+  const c = timeline.clock;
+  const W = 0.55 + 0.45 * Math.sin(0.23 * c) + 0.18 * Math.sin(0.61 * c + 1.7);
+  timeline.windX += (W + 3.5 * timeline.gust) * dt;
+
+  if (t < 2.6) timeline.vortex = smoothstep(0.0, 0.5, t);
+  else if (t < 7.4) timeline.vortex = 1.0 - smoothstep(5.5, 7.4, t);
+  else timeline.vortex = 0.0;
+
+  if (t >= 7.80 && t < 8.60) {
+    timeline.flash = Math.exp(-(t - 7.80) * 4.5);
+  } else {
+    timeline.flash = 0.0;
+  }
+}
+
+/* ==================== 8. 交互 ==================== */
+const input = {
+  yaw: 0.0,
+  yawVel: 0.0,
+  pitch: 0.0,
+  scale: 1.0,
+  pointerX: 0.0,
+  pointerY: 0.0,
+  smoothPX: 0.0,
+  smoothPY: 0.0,
+  lastInteract: -10.0,
+  dragging: false,
+  pointers: new Map(),
+  pinchDist: 0,
+  downX: 0, downY: 0, downTime: 0,
+  trail: new Float32Array(8 * 4),
+  trailIdx: 0,
+  clicks: new Float32Array(10 * 4),
+  clickIdx: 0
+};
+
+function recordTrail(clientX, clientY, strength) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (clientX - rect.left) * state.dpr;
+  const y = (rect.height - (clientY - rect.top)) * state.dpr;
+  const o = input.trailIdx * 4;
+  input.trail[o] = x;
+  input.trail[o + 1] = y;
+  input.trail[o + 2] = timeline.clock;
+  input.trail[o + 3] = strength;
+  input.trailIdx = (input.trailIdx + 1) & 7;
+}
+
+function recordClick(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const nx = clamp((clientX - rect.left) / rect.width, 0, 1);
+  const ny = clamp(1.0 - (clientY - rect.top) / rect.height, 0, 1);
+  const o = input.clickIdx * 4;
+  input.clicks[o] = nx;
+  input.clicks[o + 1] = ny;
+  input.clicks[o + 2] = timeline.clock;
+  input.clicks[o + 3] = 1.0;
+  input.clickIdx = (input.clickIdx + 1) % 10;
+  audio.playClickChime();
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  audio.unlock();
+  canvas.setPointerCapture(e.pointerId);
+  input.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  input.lastInteract = timeline.clock;
+  if (input.pointers.size === 1) {
+    input.dragging = true;
+    input.downX = e.clientX;
+    input.downY = e.clientY;
+    input.downTime = performance.now();
+    recordTrail(e.clientX, e.clientY, 0.8);
+  } else if (input.pointers.size === 2) {
+    const pts = Array.from(input.pointers.values());
+    input.pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  input.pointerX = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+  input.pointerY = clamp(1 - ((e.clientY - rect.top) / rect.height) * 2, -1, 1);
+
+  if (input.pointers.has(e.pointerId)) {
+    const prev = input.pointers.get(e.pointerId);
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    input.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    input.lastInteract = timeline.clock;
+
+    if (input.pointers.size === 1 && input.dragging) {
+      input.yaw += dx * 0.0052;
+      input.yawVel = dx * 0.0052;
+      input.pitch = clamp(input.pitch + dy * 0.0032, -10 * Math.PI / 180, 10 * Math.PI / 180);
+      recordTrail(e.clientX, e.clientY, 1.0);
+      if (Math.hypot(dx, dy) > 4) audio.playSnowBrush();
+    } else if (input.pointers.size === 2) {
+      const pts = Array.from(input.pointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (input.pinchDist > 1) {
+        input.scale = clamp(input.scale * (dist / input.pinchDist), 0.75, 1.5);
+      }
+      input.pinchDist = dist;
+    }
+  } else {
+    recordTrail(e.clientX, e.clientY, 0.55);
+  }
+});
+
+function endPointer(e) {
+  if (input.pointers.has(e.pointerId)) {
+    if (input.pointers.size === 1) {
+      const dist = Math.hypot(e.clientX - input.downX, e.clientY - input.downY);
+      const dtMs = performance.now() - input.downTime;
+      if (dist < 6 && dtMs < 300) recordClick(e.clientX, e.clientY);
+    }
+    input.pointers.delete(e.pointerId);
+  }
+  if (input.pointers.size === 0) input.dragging = false;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  input.lastInteract = timeline.clock;
+  const f = Math.exp(-e.deltaY * 0.001);
+  input.scale = clamp(input.scale * f, 0.75, 1.5);
+}, { passive: false });
+
+const btnReplay = document.getElementById('btn-replay');
+const btnAudio = document.getElementById('btn-audio');
+btnReplay.addEventListener('click', () => {
+  audio.unlock();
+  timeline.clock = 0.0;
+  timeline.t = 0.0;
+  timeline.lastStage = -1;
+  btnReplay.classList.remove('spin');
+  void btnReplay.offsetWidth;
+  btnReplay.classList.add('spin');
+  audio.playReplayArp();
+});
+btnAudio.addEventListener('click', () => {
+  audio.toggle();
+});
+
+/* ==================== 9. 音频（WebAudio 合成） ==================== */
+const audio = (() => {
+  let ctx = null, master = null, windGain = null, noiseBuf = null;
+  let enabled = false, initialized = false;
+  let nextChimeTime = 0, chimePan = -0.35, lastBrush = 0;
+  const PENTATONIC = [587.33, 659.25, 739.99, 880.0, 987.77, 1174.66];
+
+  function init() {
+    if (initialized) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 0.0;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -18;
+    comp.ratio.value = 3;
+    master.connect(comp);
+    comp.connect(ctx.destination);
+
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const ch = noiseBuf.getChannelData(0);
+    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+
+    const padFilter = ctx.createBiquadFilter();
+    padFilter.type = 'lowpass';
+    padFilter.frequency.value = 650;
+    padFilter.Q.value = 0.7;
+    const padGain = ctx.createGain();
+    padGain.gain.value = 0.14;
+    padFilter.connect(padGain);
+    padGain.connect(master);
+
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.07;
+    lfoGain.gain.value = 160;
+    lfo.connect(lfoGain);
+    lfoGain.connect(padFilter.frequency);
+    lfo.start();
+
+    [146.83, 220.0, 369.99].forEach((freq) => {
+      [-4, 4].forEach((det) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.value = freq;
+        osc.detune.value = det;
+        osc.connect(padFilter);
+        osc.start();
+      });
+    });
+
+    const windSrc = ctx.createBufferSource();
+    windSrc.buffer = noiseBuf;
+    windSrc.loop = true;
+    const windFilter = ctx.createBiquadFilter();
+    windFilter.type = 'bandpass';
+    windFilter.frequency.value = 500;
+    windFilter.Q.value = 0.6;
+    windGain = ctx.createGain();
+    windGain.gain.value = 0.05;
+    windSrc.connect(windFilter);
+    windFilter.connect(windGain);
+    windGain.connect(master);
+    windSrc.start();
+
+    const wLfo = ctx.createOscillator();
+    const wLfoG = ctx.createGain();
+    wLfo.frequency.value = 0.11;
+    wLfoG.gain.value = 0.025;
+    wLfo.connect(wLfoG);
+    wLfoG.connect(windGain.gain);
+    wLfo.start();
+
+    initialized = true;
+    nextChimeTime = ctx.currentTime + 1.0;
+  }
+
+  function setEnabled(on) {
+    init();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    enabled = on;
+    const now = ctx.currentTime;
+    master.gain.cancelScheduledValues(now);
+    master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.linearRampToValueAtTime(on ? 0.20 : 0.0, now + 0.25);
+    btnAudio.classList.toggle('muted', !on);
+  }
+
+  function playTone(freq, dur, gainVal, panVal = 0, type = 'sine', delay = 0) {
+    if (!ctx || !enabled) return;
+    const now = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(gainVal, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    if (ctx.createStereoPanner) {
+      const p = ctx.createStereoPanner();
+      p.pan.value = panVal;
+      osc.connect(g); g.connect(p); p.connect(master);
+    } else {
+      osc.connect(g); g.connect(master);
+    }
+    osc.start(now);
+    osc.stop(now + dur + 0.05);
+  }
+
+  function playNoiseSweep(dur, fStart, fEnd, gainVal) {
+    if (!ctx || !enabled || !noiseBuf) return;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuf;
+    const flt = ctx.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.Q.value = 1.4;
+    flt.frequency.setValueAtTime(fStart, now);
+    flt.frequency.exponentialRampToValueAtTime(fEnd, now + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(gainVal, now + dur * 0.35);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    src.connect(flt); flt.connect(g); g.connect(master);
+    src.start(now);
+    src.stop(now + dur + 0.05);
+  }
+
+  function tick(t) {
+    if (!ctx || !enabled) return;
+    const now = ctx.currentTime;
+    if (now >= nextChimeTime) {
+      const f = PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)];
+      playTone(f, 1.8, 0.11, chimePan);
+      chimePan = -chimePan;
+      nextChimeTime = now + 0.9 + Math.random() * 1.3;
+    }
+    let stage = 0;
+    if (t < 1.8) stage = 0;
+    else if (t < 2.6) stage = 1;
+    else if (t < 6.6) stage = 2;
+    else if (t < 7.9) stage = 3;
+    else if (t < 11.1) stage = 4;
+    else if (t < 20.5) stage = 5;
+    else stage = 6;
+
+    if (stage !== timeline.lastStage) {
+      timeline.lastStage = stage;
+      if (stage === 0) playNoiseSweep(1.6, 320, 900, 0.12);
+      else if (stage === 1) {
+        playTone(73.42, 0.45, 0.25, 0, 'sine');
+        playTone(880, 1.2, 0.12, -0.3, 'sine', 0.08);
+        playTone(1174.66, 1.4, 0.12, 0.3, 'sine', 0.22);
+      } else if (stage === 2) {
+        [587.33, 739.99, 880, 1174.66].forEach((f, idx) => playTone(f, 0.9, 0.07, (idx - 1.5) * 0.2, 'sine', idx * 0.35));
+      } else if (stage === 3) {
+        playNoiseSweep(0.9, 400, 2200, 0.12);
+        [293.66, 369.99, 440, 587.33].forEach((f) => playTone(f, 2.2, 0.08, 0, 'triangle', 0.75));
+      } else if (stage === 4) {
+        [1174.66, 987.77, 880, 739.99, 659.25, 587.33].forEach((f, idx) => playTone(f, 0.9, 0.09, 0.3 - idx * 0.12, 'sine', idx * 0.46));
+      } else if (stage === 6) {
+        playNoiseSweep(1.8, 300, 1100, 0.18);
+      }
+    }
+  }
+
+  return {
+    unlock() { if (!initialized) setEnabled(true); },
+    toggle() { setEnabled(!enabled); },
+    tick,
+    playClickChime() { playTone(PENTATONIC[Math.floor(Math.random() * PENTATONIC.length)], 1.4, 0.14, 0); },
+    playSnowBrush() {
+      const now = performance.now();
+      if (now - lastBrush > 140) {
+        lastBrush = now;
+        playNoiseSweep(0.18, 1200, 2600, 0.045);
+      }
+    },
+    playReplayArp() {
+      [587.33, 880.0, 1174.66].forEach((f, idx) => playTone(f, 1.3, 0.12, (idx - 1) * 0.25, 'sine', idx * 0.11));
+    }
+  };
+})();
+
+/* ==================== 10. 主循环（WebGL2 + Canvas2D 回退） ==================== */
+const state = {
+  dpr: Math.min(window.devicePixelRatio || 1, 2),
+  w: 1, h: 1,
+  D: 16.0, yShift: 0.0,
+  viewScale: 1.0,
+  quality: 1.0,
+  bloomPasses: IS_MOBILE ? 4 : 5,
+  lowFpsTime: 0,
+  highFpsTime: 0,
+  paused: false
+};
+
+const { data: particleData, totalCount, ranges } = generateParticles();
+
+if (gl) {
+  runWebGL2();
+} else {
+  runCanvas2DFallback();
+}
+
+function runWebGL2() {
+  const floatExt = gl.getExtension('EXT_color_buffer_float');
+  const useFloat = !!floatExt;
+  const hdrScale = useFloat ? 1.0 : 0.5;
+  const hdrRestore = useFloat ? 1.0 : 2.0;
+  const maxPointSize = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] || 64.0;
+
+  const progParticle  = createProgram(gl, PARTICLE_VS, PARTICLE_FS);
+  const progSky       = createProgram(gl, FULLSCREEN_VS, SKY_FS);
+  const progThreshold = createProgram(gl, FULLSCREEN_VS, THRESHOLD_FS);
+  const progBlur      = createProgram(gl, FULLSCREEN_VS, BLUR_FS);
+  const progComposite = createProgram(gl, FULLSCREEN_VS, COMPOSITE_FS);
+
+  if (!progParticle || !progSky || !progThreshold || !progBlur || !progComposite) {
+    runCanvas2DFallback();
+    return;
+  }
+
+  const vao = gl.createVertexArray();
+  const vbo = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, particleData, gl.STATIC_DRAW);
+  const stride = CONFIG.FLOATS_PER_PARTICLE * 4;
+  for (let i = 0; i < 5; i++) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 4, gl.FLOAT, false, stride, i * 16);
+  }
+  gl.bindVertexArray(null);
+
+  const emptyVao = gl.createVertexArray();
+
+  const uP = {};
+  [
+    'u_time','u_clock','u_viewProj','u_model','u_dpr','u_refDepth','u_viewScale',
+    'u_flash','u_vortex','u_windX','u_gust','u_lag','u_trail','u_click',
+    'u_quality','u_res','u_pointer','u_maxPointSize','u_hdrScale','u_reduced'
+  ].forEach((n) => { uP[n] = gl.getUniformLocation(progParticle, n); });
+
+  const uSky = {
+    clock: gl.getUniformLocation(progSky, 'u_clock'),
+    flash: gl.getUniformLocation(progSky, 'u_flash'),
+    res: gl.getUniformLocation(progSky, 'u_res'),
+    pointer: gl.getUniformLocation(progSky, 'u_pointer'),
+    reduced: gl.getUniformLocation(progSky, 'u_reduced')
+  };
+  const uTh = { tex: gl.getUniformLocation(progThreshold, 'u_tex') };
+  const uBl = { tex: gl.getUniformLocation(progBlur, 'u_tex'), dir: gl.getUniformLocation(progBlur, 'u_dir') };
+  const uCo = {
+    sky: gl.getUniformLocation(progComposite, 'u_sky'),
+    scene: gl.getUniformLocation(progComposite, 'u_scene'),
+    bloom: gl.getUniformLocation(progComposite, 'u_bloom'),
+    clock: gl.getUniformLocation(progComposite, 'u_clock'),
+    hdrRestore: gl.getUniformLocation(progComposite, 'u_hdrRestore')
+  };
+
+  function makeFBO(w, h, isFloat) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, isFloat ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, isFloat ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+  function destroyFBO(o) {
+    if (!o) return;
+    gl.deleteFramebuffer(o.fbo);
+    gl.deleteTexture(o.tex);
+  }
+
+  let fboScene = null, fboSky = null, bloomA = null, bloomB = null;
+  const matView = new Float32Array(16);
+  const matProj = new Float32Array(16);
+  const matVP   = new Float32Array(16);
+  const matModel = new Float32Array(16);
+
+  function resize() {
+    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = window.innerWidth, cssH = window.innerHeight;
+    state.w = Math.max(1, Math.floor(cssW * state.dpr));
+    state.h = Math.max(1, Math.floor(cssH * state.dpr));
+    canvas.width = state.w;
+    canvas.height = state.h;
+    state.viewScale = clamp(cssH / 900.0, 0.75, 1.25);
+
+    const framing = computeCameraFraming(cssW / Math.max(cssH, 1));
+    state.D = framing.D;
+    state.yShift = framing.yShift;
+
+    destroyFBO(fboScene); destroyFBO(fboSky); destroyFBO(bloomA); destroyFBO(bloomB);
+    fboScene = makeFBO(state.w, state.h, useFloat);
+    fboSky   = makeFBO(Math.max(1, state.w >> 1), Math.max(1, state.h >> 1), false);
+    bloomA   = makeFBO(Math.max(1, state.w >> 2), Math.max(1, state.h >> 2), useFloat);
+    bloomB   = makeFBO(Math.max(1, state.w >> 2), Math.max(1, state.h >> 2), useFloat);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  document.addEventListener('visibilitychange', () => {
+    state.paused = document.hidden;
+    if (!state.paused) lastTime = performance.now();
+  });
+
+  let lastTime = performance.now();
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (state.paused) return;
+
+    const rawDt = Math.min(Math.max((now - lastTime) * 0.001, 0.001), 0.5);
+    lastTime = now;
+    const smoothDt = Math.min(rawDt, 0.05);
+
+    const fps = 1.0 / rawDt;
+    if (fps < 40) {
+      state.lowFpsTime += rawDt; state.highFpsTime = 0;
+      if (state.lowFpsTime > 1.5 && state.quality > 0.61) {
+        state.quality = 0.6;
+        state.bloomPasses = Math.max(2, state.bloomPasses - 1);
+      }
+    } else if (fps > 52) {
+      state.highFpsTime += rawDt; state.lowFpsTime = 0;
+      if (state.highFpsTime > 6.0 && state.quality < 0.99) {
+        state.quality = 1.0;
+        state.bloomPasses = IS_MOBILE ? 4 : 5;
+      }
+    } else {
+      state.lowFpsTime = 0; state.highFpsTime = 0;
+    }
+
+    updateTimeline(rawDt);
+    audio.tick(timeline.t);
+
+    if (!REDUCED_MOTION) {
+      if (!input.dragging) {
+        input.yaw += input.yawVel;
+        input.yawVel *= Math.pow(0.94, 60 * smoothDt);
+        input.pitch *= Math.exp(-smoothDt / 0.6);
+        if (timeline.clock - input.lastInteract > 2.0) {
+          input.yaw += (5.0 * Math.PI / 180) * smoothDt;
+        }
+      }
+      input.smoothPX = mix(input.smoothPX, input.pointerX, 1 - Math.exp(-smoothDt * 6));
+      input.smoothPY = mix(input.smoothPY, input.pointerY, 1 - Math.exp(-smoothDt * 6));
+    }
+
+    const paraYaw = REDUCED_MOTION ? 0 : input.smoothPX * (2.0 * Math.PI / 180);
+    const paraPitch = REDUCED_MOTION ? 0 : input.smoothPY * (2.0 * Math.PI / 180);
+    const camX = Math.sin(paraYaw) * state.D;
+    const camY = 1.25 + Math.sin(paraPitch) * state.D * 0.4;
+    const camZ = Math.cos(paraYaw) * state.D;
+
+    mat4LookAt(matView, camX, camY, camZ, 0, 1.05, 0);
+    mat4Perspective(matProj, CONFIG.FOV_DEG * Math.PI / 180, state.w / state.h, CONFIG.NEAR, CONFIG.FAR, state.yShift);
+    mat4Multiply(matVP, matProj, matView);
+    buildTreeModel(matModel, input.yaw, input.pitch, input.scale);
+
+    gl.disable(gl.DEPTH_TEST);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboSky.fbo);
+    gl.viewport(0, 0, fboSky.w, fboSky.h);
+    gl.disable(gl.BLEND);
+    gl.useProgram(progSky);
+    gl.bindVertexArray(emptyVao);
+    gl.uniform1f(uSky.clock, timeline.clock);
+    gl.uniform1f(uSky.flash, timeline.flash);
+    gl.uniform2f(uSky.res, state.w, state.h);
+    gl.uniform2f(uSky.pointer, input.smoothPX, input.smoothPY);
+    gl.uniform1f(uSky.reduced, REDUCED_MOTION ? 1.0 : 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboScene.fbo);
+    gl.viewport(0, 0, fboScene.w, fboScene.h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    gl.useProgram(progParticle);
+    gl.bindVertexArray(vao);
+    gl.uniform1f(uP.u_time, timeline.t);
+    gl.uniform1f(uP.u_clock, timeline.clock);
+    gl.uniformMatrix4fv(uP.u_viewProj, false, matVP);
+    gl.uniformMatrix4fv(uP.u_model, false, matModel);
+    gl.uniform1f(uP.u_dpr, state.dpr);
+    gl.uniform1f(uP.u_refDepth, state.D);
+    gl.uniform1f(uP.u_viewScale, state.viewScale);
+    gl.uniform1f(uP.u_flash, timeline.flash);
+    gl.uniform1f(uP.u_vortex, timeline.vortex);
+    gl.uniform1f(uP.u_windX, timeline.windX);
+    gl.uniform1f(uP.u_gust, timeline.gust);
+    gl.uniform4fv(uP.u_trail, input.trail);
+    gl.uniform4fv(uP.u_click, input.clicks);
+    gl.uniform1f(uP.u_quality, state.quality);
+    gl.uniform2f(uP.u_res, state.w, state.h);
+    gl.uniform2f(uP.u_pointer, input.smoothPX, input.smoothPY);
+    gl.uniform1f(uP.u_maxPointSize, maxPointSize);
+    gl.uniform1f(uP.u_hdrScale, hdrScale);
+    gl.uniform1f(uP.u_reduced, REDUCED_MOTION ? 1.0 : 0.0);
+
+    gl.uniform1f(uP.u_lag, 0.0);
+    gl.drawArrays(gl.POINTS, 0, totalCount);
+
+    if (!REDUCED_MOTION) {
+      const lags = [0.06, 0.12];
+      for (let li = 0; li < 2; li++) {
+        gl.uniform1f(uP.u_lag, lags[li]);
+        if (timeline.t >= 1.5 && timeline.t <= 8.0) {
+          gl.drawArrays(gl.POINTS, ranges.canopyStart, ranges.canopyCount);
+        }
+        if (timeline.t >= 7.8 && timeline.t <= 11.6) {
+          gl.drawArrays(gl.POINTS, ranges.ribbonStart, ranges.ribbonCount);
+        }
+      }
+    }
+
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(emptyVao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+    gl.viewport(0, 0, bloomA.w, bloomA.h);
+    gl.useProgram(progThreshold);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, fboScene.tex);
+    gl.uniform1i(uTh.tex, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.useProgram(progBlur);
+    gl.uniform1i(uBl.tex, 0);
+    for (let p = 0; p < state.bloomPasses; p++) {
+      const spread = 1.0 + p * 0.65;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
+      gl.uniform2f(uBl.dir, spread / bloomA.w, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
+      gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
+      gl.uniform2f(uBl.dir, 0.0, spread / bloomA.h);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, state.w, state.h);
+    gl.useProgram(progComposite);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, fboSky.tex);   gl.uniform1i(uCo.sky, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, fboScene.tex); gl.uniform1i(uCo.scene, 1);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);   gl.uniform1i(uCo.bloom, 2);
+    gl.uniform1f(uCo.clock, timeline.clock);
+    gl.uniform1f(uCo.hdrRestore, hdrRestore);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+/* ==================== Canvas2D 回退（10% 粒子、同色同时间线） ==================== */
+function runCanvas2DFallback() {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const matView = new Float32Array(16), matProj = new Float32Array(16), matVP = new Float32Array(16), matModel = new Float32Array(16);
+
+  function resize() {
+    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    state.w = Math.floor(window.innerWidth * state.dpr);
+    state.h = Math.floor(window.innerHeight * state.dpr);
+    canvas.width = state.w; canvas.height = state.h;
+    const f = computeCameraFraming(window.innerWidth / Math.max(window.innerHeight, 1));
+    state.D = f.D; state.yShift = f.yShift;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  let last = performance.now();
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (document.hidden) return;
+    const dt = Math.min((now - last) * 0.001, 0.2);
+    last = now;
+    updateTimeline(dt);
+    if (!REDUCED_MOTION && !input.dragging && timeline.clock - input.lastInteract > 2.0) {
+      input.yaw += (5 * Math.PI / 180) * dt;
+    }
+
+    mat4LookAt(matView, 0, 1.25, state.D, 0, 1.05, 0);
+    mat4Perspective(matProj, CONFIG.FOV_DEG * Math.PI / 180, state.w / state.h, CONFIG.NEAR, CONFIG.FAR, state.yShift);
+    mat4Multiply(matVP, matProj, matView);
+    buildTreeModel(matModel, input.yaw, input.pitch, input.scale);
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#03060f';
+    ctx.fillRect(0, 0, state.w, state.h);
+    ctx.globalCompositeOperation = 'lighter';
+
+    const t = timeline.t;
+    for (let i = 0; i < totalCount; i += 10) {
+      const o = i * 20;
+      const kind = Math.round(particleData[o + 11]);
+      if (kind === 7) continue;
+      const birth = particleData[o + 8];
+      if ((kind === 0 || kind === 2 || kind === 4) && t < birth) continue;
+      if (kind === 0 && t > 21.8) continue;
+
+      let x = particleData[o], y = particleData[o + 1], z = particleData[o + 2];
+      if (kind === 6) {
+        y = -2.4 + (((y + 2.4 - particleData[o + 12] * timeline.clock) % 13.4) + 13.4) % 13.4;
+        x = (((x + timeline.windX + 11) % 22) + 22) % 22 - 11;
+      }
+      const useM = (kind <= 4);
+      const wx = useM ? (matModel[0] * x + matModel[4] * y + matModel[8] * z + matModel[12]) : x;
+      const wy = useM ? (matModel[1] * x + matModel[5] * y + matModel[9] * z + matModel[13]) : y;
+      const wz = useM ? (matModel[2] * x + matModel[6] * y + matModel[10] * z + matModel[14]) : z;
+
+      const cw = matVP[3] * wx + matVP[7] * wy + matVP[11] * wz + matVP[15];
+      if (cw <= 0.1) continue;
+      const sx = ((matVP[0] * wx + matVP[4] * wy + matVP[8] * wz + matVP[12]) / cw * 0.5 + 0.5) * state.w;
+      const sy = (0.5 - (matVP[1] * wx + matVP[5] * wy + matVP[9] * wz + matVP[13]) / cw * 0.5) * state.h;
+      const r = clamp(particleData[o + 3] * state.dpr * (state.D / cw) * 0.5, 0.7, 6.0);
+      const a = clamp(particleData[o + 7] * 0.85, 0, 1);
+      ctx.fillStyle = `rgba(${(particleData[o+4]*255)|0},${(particleData[o+5]*255)|0},${(particleData[o+6]*255)|0},${a.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+})();
+</script>
+</body>
+</html>
